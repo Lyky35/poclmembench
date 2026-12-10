@@ -95,7 +95,8 @@ struct ChunkCheck {
 
 }
 // -------------------------------------------------------------------------------
-OclEngine::OclEngine(int platformNr, int deviceNr) : checksFailed(false), allocErrors(0) {
+OclEngine::OclEngine(int platformNr, int deviceNr, std::ostream &output) : checksFailed(false),
+		allocErrors(0), out(output) {
 
 	std::vector<cl::Platform> platforms;
 	std::vector<cl::Device> devices;
@@ -172,7 +173,7 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 	allocErrors = 0;
 
 	if (size <= 0 || repeats <= 0) {
-		std::cout << "FAILED (invalid size or repeats)" << std::endl;
+		out << "FAILED (invalid size or repeats)" << std::endl;
 		checksFailed = true;
 		return 1;
 	}
@@ -180,7 +181,7 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 	cl::Program prg = CreateProgram(); //throws when the kernel source fails to build
 
 	if (AllocBuffers(size) == 0) {
-		std::cout << "FAILED (no buffers allocated)" << std::endl;
+		out << "FAILED (no buffers allocated)" << std::endl;
 		checksFailed = true;
 		return 1;
 	}
@@ -189,19 +190,19 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 	unsigned long mCOUNT = mSIZE / sizeof(cl_int4);
 	size_t wordCount = mSIZE / sizeof(cl_int);
 
-	std::cout << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
+	out << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
 
 	cl_int err = CL_SUCCESS;
 	cl::Kernel kernel(prg, function.c_str(), &err);
 	if (err != CL_SUCCESS) {
-		std::cout << "FAILED (kernel " << function << ": " << clErrorName(err) << ")" << std::endl;
+		out << "FAILED (kernel " << function << ": " << clErrorName(err) << ")" << std::endl;
 		checksFailed = true;
 		return 1;
 	}
 
 	cl::CommandQueue queue(context, device, CL_QUEUE_PROFILING_ENABLE, &err);
 	if (err != CL_SUCCESS) {
-		std::cout << "FAILED (command queue: " << clErrorName(err) << ")" << std::endl;
+		out << "FAILED (command queue: " << clErrorName(err) << ")" << std::endl;
 		checksFailed = true;
 		return 1;
 	}
@@ -217,8 +218,8 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 		ChunkCheck chk;
 		chk.expectedCrc = expectedCrc;
 
-		std::cout << "Chunk: " << std::setw(3) << nr ;
-		std::cout << " (" << std::setw(4) << memStart << "-"  << std::setw(4) << (memStart + size) << ")MB";
+		out << "Chunk: " << std::setw(3) << nr ;
+		out << " (" << std::setw(4) << memStart << "-"  << std::setw(4) << (memStart + size) << ")MB";
 		memStart += size;
 
 		chk.err = kernel.setArg(0, buffer);
@@ -274,48 +275,65 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 		}
 
 		double avgMs = tick2 / pow(10, 6) / repeats;
-		std::cout << " Speed: ";
+		out << " Speed: ";
 		if (chk.err == CL_SUCCESS && avgMs > 0)
-			std::cout << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+			out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
 		else
-			std::cout << "n/a ";
+			out << "n/a ";
 		if (chk.readOk)
-			std::cout << "crc:" << toHex(chk.crc) << " ";
+			out << "crc:" << toHex(chk.crc) << " ";
 		if (chk.err != CL_SUCCESS)
-			std::cout << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
+			out << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
 		if (chk.artifacts > 0)
-			std::cout << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
+			out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
 		if (chk.readOk && chk.crc != chk.expectedCrc)
-			std::cout << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
-		std::cout << (chk.ok() ? "OK" : "FAILED") << std::endl;
+			out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
+		out << (chk.ok() ? "OK" : "FAILED") << std::endl;
 
 		if (!chk.ok()) {
 			failedChunks++;
 			checksFailed = true;
+		}
+
+		if (chunkObserver) {
+			ChunkResult result;
+			result.index = nr;
+			result.startMB = memStart - size;
+			result.endMB = memStart;
+			result.speedGbs =
+					(chk.err == CL_SUCCESS && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+			result.ok = chk.ok();
+			result.crc = chk.crc;
+			result.expectedCrc = chk.expectedCrc;
+			result.artifacts = chk.artifacts;
+			result.firstBadWord = chk.firstBadWord;
+			if (chk.err != CL_SUCCESS)
+				result.error = std::string(clErrorName(chk.err)) + "@" + chk.step;
+			chunkObserver(result);
 		}
 		nr++;
 	}
 
 	err = queue.finish();
 	if (err != CL_SUCCESS) {
-		std::cout << "FAILED (queue.finish: " << clErrorName(err) << ")" << std::endl;
+		out << "FAILED (queue.finish: " << clErrorName(err) << ")" << std::endl;
 		checksFailed = true;
 	}
 
 	if (!checksFailed) {
-		std::cout << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"
+		out << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"
 				<< toHex(expectedCrc);
 		if (allocErrors > 0)
-			std::cout << ", " << allocErrors << " chunk(s) skipped (allocation failed)";
-		std::cout << ")" << std::endl;
+			out << ", " << allocErrors << " chunk(s) skipped (allocation failed)";
+		out << ")" << std::endl;
 		return 0;
 	}
-	std::cout << "RESULT: FAILED (";
+	out << "RESULT: FAILED (";
 	if (failedChunks > 0)
-		std::cout << failedChunks << "/" << buffers.size() << " chunks with crc/error/artifact problems";
+		out << failedChunks << "/" << buffers.size() << " chunks with crc/error/artifact problems";
 	if (err != CL_SUCCESS)
-		std::cout << (failedChunks > 0 ? ", " : "") << "queue.finish:" << clErrorName(err);
-	std::cout << ")" << std::endl;
+		out << (failedChunks > 0 ? ", " : "") << "queue.finish:" << clErrorName(err);
+	out << ")" << std::endl;
 	return 1;
 }
 // -------------------------------------------------------------------------------
@@ -323,30 +341,76 @@ size_t OclEngine::AllocBuffers(int chunkSize) {
 	unsigned long mSIZE = chunkSize * (int)pow(2,20);
 	cl_ulong mGlobalMemSize = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
 	for (unsigned int i = 0; i < mGlobalMemSize / (mSIZE - 1); i++) {
-//		std::cout << "Allocating chunk: " << std::setw(3) << i;
+//		out << "Allocating chunk: " << std::setw(3) << i;
 		cl_int err = CL_SUCCESS;
 		cl::Buffer memBuf(context, 0, mSIZE, NULL, &err);
 		if (err == CL_SUCCESS && memBuf() != NULL) {
 			size_t check = memBuf.getInfo<CL_MEM_SIZE>();
 			if (check == mSIZE) {
 				buffers.push_back(memBuf);
-//				std::cout << " ok: " << check << " bytes" << std::endl;
+//				out << " ok: " << check << " bytes" << std::endl;
 			} else {
 				allocErrors++;
-				std::cout << "Problem !!! buffer reports " << check << " bytes" << std::endl;
+				out << "Problem !!! buffer reports " << check << " bytes" << std::endl;
 			}
 		} else {
 			allocErrors++;
-			std::cout << "Problem !!! " << clErrorName(err) << std::endl;
+			out << "Problem !!! " << clErrorName(err) << std::endl;
 		}
 	}
-	std::cout << "allocated " << buffers.size() * mSIZE << " bytes " << std::fixed << std::setprecision(2)
+	out << "allocated " << buffers.size() * mSIZE << " bytes " << std::fixed << std::setprecision(2)
 			<< (buffers.size() * mSIZE) / pow(2, 30) << " GB" << std::endl;
 	if (allocErrors > 0)
-		std::cout << "Problem !!! " << allocErrors << " chunk(s) could not be allocated" << std::endl;
+		out << "Problem !!! " << allocErrors << " chunk(s) could not be allocated" << std::endl;
 	return buffers.size();
 }
 
+// -------------------------------------------------------------------------------
+std::vector<PlatformEntry> OclEngine::enumeratePlatforms() {
+	std::vector<PlatformEntry> entries;
+	std::vector<cl::Platform> platforms;
+	cl_int err = cl::Platform::get(&platforms);
+	if (err != CL_SUCCESS)
+		return entries;
+	for (auto &p : platforms) {
+		PlatformEntry pe;
+		pe.name = p.getInfo<CL_PLATFORM_NAME>();
+		pe.vendor = p.getInfo<CL_PLATFORM_VENDOR>();
+		pe.version = p.getInfo<CL_PLATFORM_VERSION>();
+		std::vector<cl::Device> devices;
+		p.getDevices(CL_DEVICE_TYPE_ALL, &devices);
+		for (auto &d : devices) {
+			DeviceEntry de;
+			de.name = d.getInfo<CL_DEVICE_NAME>();
+			de.vendor = d.getInfo<CL_DEVICE_VENDOR>();
+			de.globalMem = d.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
+			de.maxAllocMem = d.getInfo<CL_DEVICE_MAX_MEM_ALLOC_SIZE>();
+			de.type = d.getInfo<CL_DEVICE_TYPE>();
+			de.available = d.getInfo<CL_DEVICE_AVAILABLE>();
+			pe.devices.push_back(de);
+		}
+		entries.push_back(pe);
+	}
+	return entries;
+}
+// -------------------------------------------------------------------------------
+std::string OclEngine::deviceName() const {
+	return device.getInfo<CL_DEVICE_NAME>();
+}
+// -------------------------------------------------------------------------------
+cl_ulong OclEngine::globalMemory() const {
+	return device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
+}
+// -------------------------------------------------------------------------------
+size_t OclEngine::plannedChunkCount(int chunkSize) const {
+	if (chunkSize <= 0)
+		return 0;
+	unsigned long mSIZE = chunkSize * (unsigned long) pow(2, 20);
+	if (mSIZE <= 1)
+		return 0;
+	// same formula as AllocBuffers()
+	return device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>() / (mSIZE - 1);
+}
 // -------------------------------------------------------------------------------
 OclEngine::~OclEngine() {
 }
@@ -368,7 +432,7 @@ __kernel void membench_write(__global int4 *dst){
 
 	err = prg.build("-cl-std=CL1.2");
 	if (err) {
-		std::cout << "error:" << clErrorName(err) << " info:"
+		out << "error:" << clErrorName(err) << " info:"
 				<< prg.getBuildInfo<CL_PROGRAM_BUILD_LOG>(device) << std::endl;
 		throw std::runtime_error(std::string("program build failed: ") + clErrorName(err));
 	}
