@@ -283,6 +283,34 @@ unsigned long long deviceLocalBytes(
 }
 
 /**
+ * Order the physical devices the same way everywhere: hardware GPUs first,
+ * software fallbacks (WARP, llvmpipe, ...) last. Both enumerate() and run()
+ * call this, so the index the GUI maps a device name onto is the index run()
+ * uses.
+ */
+void sortGpusFirst(std::vector<VkPhysicalDevice> &devices) {
+	std::vector<size_t> isGpu(devices.size(), 0);
+	for (size_t i = 0; i < devices.size(); i++) {
+		VkPhysicalDeviceProperties props;
+		memset(&props, 0, sizeof(props));
+		g_vk.vkGetPhysicalDeviceProperties(devices[i], &props);
+		isGpu[i] = (props.deviceType
+				== VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+				|| props.deviceType
+					== VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 1 : 0;
+	}
+	std::vector<size_t> order(devices.size());
+	for (size_t i = 0; i < order.size(); i++)
+		order[i] = i;
+	std::stable_sort(order.begin(), order.end(),
+			[&isGpu](size_t a, size_t b) { return isGpu[a] > isGpu[b]; });
+	std::vector<VkPhysicalDevice> sorted(devices.size());
+	for (size_t i = 0; i < sorted.size(); i++)
+		sorted[i] = devices[order[i]];
+	devices.swap(sorted);
+}
+
+/**
  * All Vulkan objects created by run(), destroyed together on every exit
  * path so the error handling stays linear.
  */
@@ -376,6 +404,7 @@ std::vector<BackendDeviceInfo> enumerate() {
 	if (count > 0) {
 		std::vector<VkPhysicalDevice> devices(count);
 		g_vk.vkEnumeratePhysicalDevices(instance, &count, devices.data());
+		sortGpusFirst(devices);
 		for (uint32_t i = 0; i < count; i++) {
 			VkPhysicalDeviceProperties props;
 			memset(&props, 0, sizeof(props));
@@ -438,6 +467,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	}
 	std::vector<VkPhysicalDevice> devices(count);
 	g_vk.vkEnumeratePhysicalDevices(s.instance, &count, devices.data());
+	sortGpusFirst(devices);
 	s.physical = devices[deviceIdx];
 
 	VkPhysicalDeviceProperties props;
@@ -473,6 +503,26 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 	s.queueFamily = (uint32_t) family;
+	{
+		const char *typeStr =
+				props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+				? "discrete GPU"
+				: props.deviceType
+					== VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+				? "integrated GPU"
+				: props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU
+				? "software (CPU) device"
+				: props.deviceType
+					== VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
+				? "virtual GPU"
+				: "other";
+		out << "device: " << props.deviceName << ", type: " << typeStr
+				<< ", queue family " << family << " with "
+				<< families[family].queueCount << " queue(s)" << std::endl;
+		if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+			out << "WARNING: software Vulkan device (CPU fallback): expect "
+					"low speeds and an idle GPU" << std::endl;
+	}
 
 	// ------------------------------------------------- chunk geometry
 	// The chunk buffers are allocated lazily, right before each chunk
