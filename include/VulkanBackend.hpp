@@ -33,10 +33,13 @@ std::vector<BackendDeviceInfo> enumerate();
  * @param repeats number of timed kernel dispatches per chunk
  * @param out progress output, same format as the console tool
  * @param observer optional per chunk callback for the GUI grid
+ * @param maxChunks stop after this many chunks, 0 = use all device memory
+ *        (the automated test passes a small value, software devices report
+ *        the whole system RAM as device local memory)
  * @return 0 when all chunks passed, 1 when FAILED was reported
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer);
+		const ChunkObserver &observer, int maxChunks = 0);
 
 }
 

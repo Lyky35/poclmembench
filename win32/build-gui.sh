@@ -34,7 +34,7 @@ if [ ! -f "$BUILD/libopencl.a" ]; then
 		--input-def win32/OpenCL.def
 fi
 
-SOURCES=(src/main_gui.cpp src/OclEngine.cpp src/CudaBackend.cpp src/RocmBackend.cpp)
+SOURCES=(src/main_gui.cpp src/OclEngine.cpp src/CudaBackend.cpp src/RocmBackend.cpp src/VulkanBackend.cpp)
 OBJECTS=()
 for src in "${SOURCES[@]}"; do
 	obj="$BUILD/$(basename "$src" .cpp).gui.o"

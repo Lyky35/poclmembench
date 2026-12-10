@@ -34,7 +34,8 @@ if(WIN32)
 		src/main_gui.cpp
 		src/OclEngine.cpp
 		src/CudaBackend.cpp
-		src/RocmBackend.cpp)
+		src/RocmBackend.cpp
+		src/VulkanBackend.cpp)
 	target_link_libraries(poclmembench-gui OpenCL::OpenCL comctl32)
 	if(POCLENGBENCH_ENABLE_ROCM)
 		target_compile_definitions(poclmembench-gui PRIVATE POCLENGBENCH_ENABLE_ROCM)
@@ -53,4 +54,14 @@ endif()
 if(Boost_FOUND)
 	enable_testing()
 	add_subdirectory(test)
+endif()
+
+# Vulkan backend test (POSIX): lists the Vulkan devices and runs a small
+# capped benchmark on the first one. Skips with a passing result when no
+# Vulkan device is present, so it is safe on machines without a GPU/driver.
+if(UNIX)
+	enable_testing()
+	add_executable(vulkan_backend_test test/vulkan_test.cpp src/VulkanBackend.cpp)
+	target_link_libraries(vulkan_backend_test OpenCL::OpenCL ${CMAKE_DL_LIBS})
+	add_test(NAME vulkan_backend_test COMMAND vulkan_backend_test)
 endif()
