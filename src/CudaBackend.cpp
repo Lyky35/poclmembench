@@ -56,6 +56,9 @@ typedef CUresult (*PFN_cuEventSynchronize)(CUevent);
 typedef CUresult (*PFN_cuEventElapsedTime)(float *, CUevent, CUevent);
 typedef CUresult (*PFN_cuEventDestroy)(CUevent);
 typedef CUresult (*PFN_cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
+typedef CUresult (*PFN_cuCtxPushCurrent)(CUcontext);
+typedef CUresult (*PFN_cuCtxPopCurrent)(CUcontext *);
+typedef const char * (*PFN_cuGetErrorString)(CUresult);
 typedef CUresult (*PFN_cuLaunchKernel)(CUfunction, unsigned, unsigned,
 		unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **,
 		void **);
@@ -84,6 +87,9 @@ struct CudaApi {
 	PFN_cuEventDestroy cuEventDestroy;
 	PFN_cuMemcpyDtoH cuMemcpyDtoH;
 	PFN_cuLaunchKernel cuLaunchKernel;
+	PFN_cuCtxPushCurrent cuCtxPushCurrent;
+	PFN_cuCtxPopCurrent cuCtxPopCurrent;
+	PFN_cuGetErrorString cuGetErrorString;
 
 	CudaApi() :
 			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
@@ -93,7 +99,9 @@ struct CudaApi {
 			cuModuleUnload(NULL), cuStreamCreate(NULL), cuStreamDestroy(NULL),
 			cuEventCreate(NULL), cuEventRecord(NULL),
 			cuEventSynchronize(NULL), cuEventElapsedTime(NULL),
-			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL) {
+			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL),
+		cuCtxPushCurrent(NULL), cuCtxPopCurrent(NULL),
+		cuGetErrorString(NULL) {
 	}
 
 	bool load() {
@@ -141,6 +149,21 @@ struct CudaApi {
 		cuMemcpyDtoH = (PFN_cuMemcpyDtoH) GetProcAddress(dll, "cuMemcpyDtoH_v2");
 		cuLaunchKernel = (PFN_cuLaunchKernel) GetProcAddress(dll,
 				"cuLaunchKernel");
+		cuCtxPushCurrent = (PFN_cuCtxPushCurrent) GetProcAddress(dll,
+				"cuCtxPushCurrent_v2");
+		if (!cuCtxPushCurrent)
+			cuCtxPushCurrent = (PFN_cuCtxPushCurrent) GetProcAddress(dll,
+					"cuCtxPushCurrent");
+		cuCtxPopCurrent = (PFN_cuCtxPopCurrent) GetProcAddress(dll,
+				"cuCtxPopCurrent_v2");
+		if (!cuCtxPopCurrent)
+			cuCtxPopCurrent = (PFN_cuCtxPopCurrent) GetProcAddress(dll,
+					"cuCtxPopCurrent");
+		cuGetErrorString = (PFN_cuGetErrorString) GetProcAddress(dll,
+				"cuGetErrorString_v2");
+		if (!cuGetErrorString)
+			cuGetErrorString = (PFN_cuGetErrorString) GetProcAddress(dll,
+					"cuGetErrorString");
 		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
 				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
 				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
@@ -161,6 +184,14 @@ CudaApi g_cuda;
 /** value written by the fill kernel, 125 = 0x7D per byte of the int4 */
 const int FILL_VALUE = 125;
 const unsigned BLOCK_SIZE = 256;
+
+/** driver error text, empty when cuGetErrorString is unavailable */
+std::string cudaError(CUresult r) {
+	if (!g_cuda.cuGetErrorString)
+		return std::string();
+	const char *s = g_cuda.cuGetErrorString(r);
+	return s ? std::string(s) : std::string();
+}
 
 std::string toHex(uint32_t value) {
 	std::ostringstream os;
@@ -252,13 +283,25 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	// JIT compile the embedded PTX and resolve the fill kernel
 	CUmodule module = NULL;
 	CUfunction function = NULL;
-	CUresult r = g_cuda.cuModuleLoadData(&module, CUDA_FILL_KERNEL_PTX);
+	CUresult r = g_cuda.cuModuleLoadData(&module,
+			CUDA_FILL_KERNEL_PTX_COMPAT);
 	if (r == 0)
 		r = g_cuda.cuModuleGetFunction(&function, module, "membench_fill");
 	if (r != 0 || !function) {
-		out << "FAILED (kernel JIT/load, cu result " << r
-				<< ", requires a Turing or newer GPU with a current driver)"
-				<< std::endl;
+		if (module)
+			g_cuda.cuModuleUnload(module);
+		module = NULL;
+		r = g_cuda.cuModuleLoadData(&module, CUDA_FILL_KERNEL_PTX);
+		if (r == 0)
+			r = g_cuda.cuModuleGetFunction(&function, module,
+					"membench_fill");
+	}
+	if (r != 0 || !function) {
+		out << "FAILED (kernel JIT/load, cu result " << r;
+		std::string why = cudaError(r);
+		if (!why.empty())
+			out << " (" << why << ")";
+		out << ")" << std::endl;
 		g_cuda.cuCtxDestroy(ctx);
 		return 1;
 	}
@@ -317,6 +360,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::mutex outMutex;
 
 	auto runRange = [&](size_t begin, size_t end) {
+		// the context must be current on every thread that launches;
+		// worker threads push it themselves
+		if (g_cuda.cuCtxPushCurrent)
+			g_cuda.cuCtxPushCurrent(ctx);
 		// per worker stream: the launches and timing events of one
 		// worker stay on their own stream, so parallel workers do not
 		// serialise behind each other
@@ -462,6 +509,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			g_cuda.cuEventDestroy(evEnd);
 		if (stream)
 			g_cuda.cuStreamDestroy(stream);
+		if (g_cuda.cuCtxPopCurrent) {
+			CUcontext dummy = NULL;
+			g_cuda.cuCtxPopCurrent(&dummy);
+		}
 	};
 
 	if (workers <= 1) {
