@@ -50,7 +50,7 @@ static const int WINDOW_H = 580;
 // VRAM chunk grid geometry (client coordinates)
 #define GRID_X    12
 #define GRID_Y    96
-#define GRID_W    753
+#define GRID_W    740
 #define GRID_H    250
 #define LEGEND_H  22
 
@@ -700,7 +700,7 @@ static void createControls(HWND hwnd) {
 	makeControl("STATIC", "Device:", SS_LEFT, 415, 16, 55, 16, hwnd, 0,
 			uiFont);
 	g_deviceCombo = makeControl("COMBOBOX", "",
-			CBS_DROPDOWNLIST | WS_VSCROLL, 475, 12, 290, 300, hwnd,
+			CBS_DROPDOWNLIST | WS_VSCROLL, 475, 12, 270, 300, hwnd,
 			ID_DEVICE_COMBO, uiFont);
 
 	// --- row 2: backend toggle group
@@ -730,14 +730,14 @@ static void createControls(HWND hwnd) {
 	}
 	g_runButton = makeControl("BUTTON", "Run test", BS_DEFPUSHBUTTON, 475, 54,
 			120, 28, hwnd, ID_RUN_BUTTON, uiFont);
-	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON, 610,
+	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON, 600,
 			54, 155, 28, hwnd, ID_LOG_BUTTON, uiFont);
 	EnableWindow(g_runButton, FALSE); // until platforms are enumerated
 
 	// --- log window (hidden until toggled)
 	g_logEdit = makeControl("EDIT", "",
 			ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
-			12, 366, 753, 160, hwnd, ID_LOG_EDIT, g_logFont);
+			12, 366, 740, 160, hwnd, ID_LOG_EDIT, g_logFont);
 
 	// --- status bar
 	g_status = makeControl(STATUSCLASSNAME, "",

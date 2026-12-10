@@ -1,4 +1,6 @@
 build/
+build_lin/
+build_win/
 /Release/
 .cproject
 .project
