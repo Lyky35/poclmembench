@@ -38,17 +38,18 @@ namespace {
 
 // ------------------------------------------------------- HIP runtime types
 typedef int hipError_t;
-/** the fields the backend reads; the padding keeps the buffer large enough
- * for whatever the installed runtime writes into it */
-typedef struct HipDeviceProp {
-	char name[256];
-	size_t totalGlobalMem;
-	char pad[4096];
-} HipDeviceProp;
-
+/**
+ * Device name and memory size come from hipDeviceGetName() and
+ * hipMemGetInfo(), not from hipGetDeviceProperties(): hipDeviceProp_t
+ * changed its field order between HIP versions (HIP 6 inserted uuid/luid
+ * fields before totalGlobalMem), so reading the struct through a fixed
+ * layout would pick up the wrong bytes on newer runtimes. The two APIs
+ * below are plain C with a stable signature.
+ */
 typedef hipError_t (*PFN_hipInit)(unsigned);
 typedef hipError_t (*PFN_hipGetDeviceCount)(int *);
-typedef hipError_t (*PFN_hipGetDeviceProperties)(HipDeviceProp *, int);
+typedef hipError_t (*PFN_hipDeviceGetName)(char *, int, int);
+typedef hipError_t (*PFN_hipMemGetInfo)(size_t *, size_t *);
 typedef hipError_t (*PFN_hipSetDevice)(int);
 typedef hipError_t (*PFN_hipMalloc)(void **, size_t);
 typedef hipError_t (*PFN_hipFree)(void *);
@@ -75,7 +76,8 @@ struct HipApi {
 #endif
 	PFN_hipInit hipInit;
 	PFN_hipGetDeviceCount hipGetDeviceCount;
-	PFN_hipGetDeviceProperties hipGetDeviceProperties;
+	PFN_hipDeviceGetName hipDeviceGetName;
+	PFN_hipMemGetInfo hipMemGetInfo;
 	PFN_hipSetDevice hipSetDevice;
 	PFN_hipMalloc hipMalloc;
 	PFN_hipFree hipFree;
@@ -96,7 +98,8 @@ struct HipApi {
 #else
 			lib(NULL),
 #endif
-			hipInit(NULL), hipGetDeviceCount(NULL), hipGetDeviceProperties(NULL),
+			hipInit(NULL), hipGetDeviceCount(NULL), hipDeviceGetName(NULL),
+			hipMemGetInfo(NULL),
 			hipSetDevice(NULL), hipMalloc(NULL), hipFree(NULL), hipMemcpy(NULL),
 			hipMemset(NULL), hipStreamCreate(NULL), hipStreamDestroy(NULL),
 			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
@@ -133,8 +136,8 @@ struct HipApi {
 			return false;
 hipInit = (PFN_hipInit) symbol("hipInit");
 		hipGetDeviceCount = (PFN_hipGetDeviceCount) symbol("hipGetDeviceCount");
-		hipGetDeviceProperties = (PFN_hipGetDeviceProperties)
-				symbol("hipGetDeviceProperties");
+		hipDeviceGetName = (PFN_hipDeviceGetName) symbol("hipDeviceGetName");
+		hipMemGetInfo = (PFN_hipMemGetInfo) symbol("hipMemGetInfo");
 		hipSetDevice = (PFN_hipSetDevice) symbol("hipSetDevice");
 		hipMalloc = (PFN_hipMalloc) symbol("hipMalloc");
 		hipFree = (PFN_hipFree) symbol("hipFree");
@@ -151,7 +154,8 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 		hipEventDestroy = (PFN_hipEventDestroy) symbol("hipEventDestroy");
 		hipGetErrorString = (PFN_hipGetErrorString) symbol("hipGetErrorString");
 #undef HIP_GET
-		if (!hipGetDeviceCount || !hipGetDeviceProperties || !hipMalloc
+		if (!hipGetDeviceCount || !hipDeviceGetName || !hipMemGetInfo
+				|| !hipMalloc
 				|| !hipFree || !hipMemcpy || !hipMemset)
 			return false;
 		return true;
@@ -202,18 +206,23 @@ std::vector<BackendDeviceInfo> enumerate() {
 	int count = 0;
 	g_hip.hipGetDeviceCount(&count);
 	for (int i = 0; i < count; i++) {
-		HipDeviceProp prop;
-		memset(&prop, 0, sizeof(prop));
-		if (g_hip.hipGetDeviceProperties(&prop, i) != 0)
-			continue;
+		char name[256];
+		name[0] = 0;
+		g_hip.hipDeviceGetName(name, (int) sizeof(name), i);
+		// hipMemGetInfo reports on the current device, select it first
+		g_hip.hipSetDevice(i);
+		size_t freeBytes = 0, totalBytes = 0;
+		g_hip.hipMemGetInfo(&freeBytes, &totalBytes);
 		BackendDeviceInfo info;
-		info.name = prop.name;
+		info.name = name;
 		info.vendor = "AMD";
-		info.globalMem = (unsigned long long) prop.totalGlobalMem;
+		info.globalMem = (unsigned long long) totalBytes;
 		info.isGpu = true;
 		info.kind = BACKEND_ROCM;
 		list.push_back(info);
 	}
+	/** leave the runtime on device 0, enumerate() must not change state */
+	g_hip.hipSetDevice(0);
 	return list;
 }
 
@@ -241,17 +250,25 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 
-	HipDeviceProp prop;
-	memset(&prop, 0, sizeof(prop));
-	if (g_hip.hipGetDeviceProperties(&prop, device) != 0) {
-		out << "FAILED (hipGetDeviceProperties)" << std::endl;
+	g_hip.hipSetDevice(device);
+	char name[256];
+	name[0] = 0;
+	if (g_hip.hipDeviceGetName(name, (int) sizeof(name), device) != 0) {
+		out << "FAILED (hipDeviceGetName)" << std::endl;
 		return 1;
 	}
-	g_hip.hipSetDevice(device);
+	// total device memory via the layout free API (reports on the device
+	// selected above)
+	size_t freeBytes = 0, totalBytes = 0;
+	if (g_hip.hipMemGetInfo(&freeBytes, &totalBytes) != 0
+			|| totalBytes == 0) {
+		out << "FAILED (hipMemGetInfo)" << std::endl;
+		return 1;
+	}
 
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	unsigned long long capacity = (unsigned long long) prop.totalGlobalMem
+	unsigned long long capacity = (unsigned long long) totalBytes
 			/ (chunkBytes - 1);
 	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
 		capacity = (unsigned long long) maxChunks;
@@ -285,7 +302,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), mSIZE);
 
-	out << "Running Bench test on:" << prop.name << std::endl;
+	out << "Running Bench test on:" << name << std::endl;
 
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
 	// parallel > 1 spreads the chunks over one worker per CPU core
