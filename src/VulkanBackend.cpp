@@ -541,6 +541,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					(unsigned long long) parallel, chunkLimit);
 	if (workers < 1)
 		workers = 1;
+	/**
+	 * Dispatches per submit: the repeats of one chunk are recorded into
+	 * command buffers with this many dispatches each and submitted as
+	 * groups - one host round trip per group instead of one per dispatch.
+	 * Capped so a single submit never runs long enough to trip a driver
+	 * watchdog on slow devices.
+	 */
+	const int vkBatch = repeats < 256 ? repeats : 256;
 
 	// ask the family for as many queues as there are workers (capped by
 	// what it exposes): with a multi queue family the parallel workers
@@ -701,7 +709,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		memset(&qpc, 0, sizeof(qpc));
 		qpc.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
 		qpc.queryType = VK_QUERY_TYPE_TIMESTAMP;
-		qpc.queryCount = 2u * (uint32_t) workers;
+		qpc.queryCount = 2u * (uint32_t) workers
+				* (uint32_t) vkBatch;
 		if (g_vk.vkCreateQueryPool(s.device, &qpc, NULL, &s.queryPool)
 				!= VK_SUCCESS)
 			s.queryPool = VK_NULL_HANDLE; /** fall back to the host clock */
@@ -850,6 +859,69 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	};
 
 	/**
+	 * Record a group of `count` fill dispatches into one command buffer,
+	 * with a timestamp pair per dispatch and a buffer barrier between the
+	 * dispatches, so every dispatch starts after the previous one finished
+	 * and the timestamps measure honest per-dispatch times. One submit per
+	 * group instead of one per dispatch: on Windows a submit/fence round
+	 * trip costs milliseconds, and hundreds of them per chunk dominated
+	 * the gap between the chunk log lines.
+	 */
+	auto recordBatch = [&](WorkerCtx &w, int count) -> VkResult {
+		VkResult rr = g_vk.vkResetCommandBuffer(w.cb, 0);
+		if (rr != VK_SUCCESS)
+			return rr;
+		VkCommandBufferBeginInfo bi;
+		memset(&bi, 0, sizeof(bi));
+		bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		rr = g_vk.vkBeginCommandBuffer(w.cb, &bi);
+		if (rr != VK_SUCCESS)
+			return rr;
+		const bool useTs = s.queryPool != VK_NULL_HANDLE;
+		if (useTs)
+			g_vk.vkCmdResetQueryPool(w.cb, s.queryPool, w.qBase,
+					(uint32_t) (2 * count));
+		g_vk.vkCmdBindPipeline(w.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+				s.pipeline);
+		g_vk.vkCmdBindDescriptorSets(w.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+				s.pipelineLayout, 0, 1, &w.set, 0, NULL);
+		g_vk.vkCmdPushConstants(w.cb, s.pipelineLayout,
+				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
+				&vectorCount);
+		for (int i = 0; i < count; i++) {
+			if (useTs && i > 0) {
+				/** order the dispatches on the GPU (write after write
+				 * on the chunk buffer) */
+				VkBufferMemoryBarrier barrier;
+				memset(&barrier, 0, sizeof(barrier));
+				barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				barrier.srcQueueFamilyIndex = s.queueFamily;
+				barrier.dstQueueFamilyIndex = s.queueFamily;
+				barrier.buffer = s.buffers[w.curBuf];
+				barrier.offset = 0;
+				barrier.size = chunkBytes;
+				g_vk.vkCmdPipelineBarrier(w.cb,
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL,
+						1, &barrier, 0, NULL);
+			}
+			if (useTs)
+				g_vk.vkCmdWriteTimestamp(w.cb,
+						VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool,
+						w.qBase + 2u * (uint32_t) i);
+			g_vk.vkCmdDispatch(w.cb, workGroups, 1, 1);
+			if (useTs)
+				g_vk.vkCmdWriteTimestamp(w.cb,
+						VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool,
+						w.qBase + 2u * (uint32_t) i + 1u);
+		}
+		return g_vk.vkEndCommandBuffer(w.cb);
+	};
+
+	/**
 	 * Submit the recorded command buffer and wait for it. The submit
 	 * itself is serialised (Vulkan requires external synchronisation of
 	 * queues); with a multi queue family the workers submit on separate
@@ -895,7 +967,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		WorkerCtx w;
 		w.queue = workerQueues[t % workerQueues.size()];
 		w.set = descriptorSets[t];
-		w.qBase = 2u * (uint32_t) t;
+		w.qBase = 2u * (uint32_t) t * (uint32_t) vkBatch;
 		w.curBuf = 0;
 		VkCommandBufferAllocateInfo cabi;
 		memset(&cabi, 0, sizeof(cabi));
@@ -1024,11 +1096,16 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			if (err == VK_SUCCESS)
 				err = submitAndWait(w);
 
-			// timed runs (fill only, no readback copy in the timed passes)
+			// timed runs (fill only, no readback copy in the timed
+			// passes): the dispatches go into groups of vkBatch with one
+			// submit per group, so a chunk costs repeats/vkBatch host
+			// round trips instead of one per dispatch
 			bool timingOk = (err == VK_SUCCESS);
 			double totalMs = 0;
-			for (int i = 0; i < repeats && timingOk; i++) {
-				err = record(w, true, false);
+			for (int done = 0; done < repeats && timingOk;) {
+				const int count = repeats - done < vkBatch
+						? repeats - done : vkBatch;
+				err = recordBatch(w, count);
 				if (err != VK_SUCCESS) {
 					timingOk = false;
 					break;
@@ -1041,20 +1118,24 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					break;
 				}
 				if (s.queryPool != VK_NULL_HANDLE) {
-					uint64_t ts[2] = { 0, 0 };
-					err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool, w.qBase, 2,
-							sizeof(ts), ts, sizeof(ts[0]),
-							VK_QUERY_RESULT_64_BIT);
+					std::vector<uint64_t> ts((size_t) 2 * (size_t) count);
+					err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool,
+							w.qBase, (uint32_t) (2 * count),
+							ts.size() * sizeof(uint64_t), ts.data(),
+							sizeof(ts[0]), VK_QUERY_RESULT_64_BIT);
 					if (err != VK_SUCCESS) {
 						timingOk = false;
 						break;
 					}
-					totalMs += (double) (ts[1] - ts[0])
-							* (double) props.limits.timestampPeriod / 1e6;
+					for (int i = 0; i < count; i++)
+						totalMs += (double) (ts[2 * (size_t) i + 1]
+								- ts[2 * (size_t) i])
+								* (double) props.limits.timestampPeriod / 1e6;
 				} else {
 					totalMs += std::chrono::duration<double, std::milli> (t1 - t0)
 							.count();
 				}
+				done += count;
 			}
 
 			// one readback copy per chunk (not per repeat), like the OpenCL
