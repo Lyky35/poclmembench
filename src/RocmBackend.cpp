@@ -17,20 +17,24 @@
 #include "RocmBackend.hpp"
 #include "Crc32.hpp"
 
-#ifdef POCLEMGBENCH_ENABLE_ROCM
+#ifdef POCLENGBENCH_ENABLE_ROCM
 
 #include <hip/hip_runtime.h>
 
 namespace {
 
-/** value written by the fill kernel, 125 = 0x7D per byte of the int4 */
+/** value written by the fill kernel: every 32 bit word of the buffer = 125 */
 const int FILL_VALUE = 125;
 const unsigned BLOCK_SIZE = 256;
 
+// make_int4() writes all four components explicitly. A bare (int4)125 cast is
+// not portable here - on CUDA it lowers to {125,0,0,0} instead of broadcasting,
+// which would not match the host reference (every word = 125). make_int4()
+// guarantees the same content as the OpenCL and Vulkan kernels.
 __global__ void membench_fill(int4 *dst, int n) {
 	int no = blockIdx.x * blockDim.x + threadIdx.x;
 	if (no < n)
-		dst[no] = (int4) 125;
+		dst[no] = make_int4(125, 125, 125, 125);
 }
 
 std::string toHex(uint32_t value) {
@@ -123,9 +127,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	const int wordCount = (int) (mSIZE / 4);      // number of int32 words
 	const int vectorCount = (int) (mSIZE / 16);   // number of int4 vectors
 
-	// host side reference content (every byte 0x7D = int 125) and expected CRC
-	std::vector<unsigned char> host((size_t) mSIZE, 0x7D);
-	uint32_t expectedCrc = crc32::compute(host.data(), (size_t) mSIZE);
+	// host side reference content (every int32 word = 125, exactly what the
+	// kernel's make_int4(125,125,125,125) writes) and expected CRC
+	std::vector<unsigned int> reference((size_t) wordCount, FILL_VALUE);
+	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
+
+	// read back buffer, reused for every chunk
+	std::vector<unsigned char> readback((size_t) mSIZE, 0);
 
 	out << "Running Bench test on:" << prop.name << std::endl;
 
@@ -182,8 +190,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		// read the whole chunk back to the host
 		bool readOk = false;
 		if (timingOk) {
-			std::fill(host.begin(), host.end(), (unsigned char) 0);
-			err = hipMemcpy(host.data(), dptr, (size_t) mSIZE,
+			err = hipMemcpy(readback.data(), dptr, (size_t) mSIZE,
 					hipMemcpyDeviceToHost);
 			readOk = (err == hipSuccess);
 		}
@@ -193,8 +200,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		size_t artifacts = 0;
 		size_t firstBadWord = 0;
 		if (readOk) {
-			crc = crc32::compute(host.data(), (size_t) mSIZE);
-			const int *words = (const int *) host.data();
+			crc = crc32::compute(readback.data(), (size_t) mSIZE);
+			const int *words = (const int *) readback.data();
 			for (int w = 0; w < wordCount; w++) {
 				if (words[w] != FILL_VALUE) {
 					if (artifacts == 0)
@@ -300,4 +307,4 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 
 }
 
-#endif // POCLEMGBENCH_ENABLE_ROCM
+#endif // POCLENGBENCH_ENABLE_ROCM
