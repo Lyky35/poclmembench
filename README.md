@@ -68,6 +68,10 @@ a Win32 application without external UI dependencies:
 	automatically when the backend is not available on the machine
 *	**chunk size dropdown** - 16 to 512 MB per chunk
 *	**Run test** button
+*	**Lazy chunking** checkbox in the bottom row, checked by default - checked,
+	the chunks are benchmarked one at a time in order (the standard behaviour);
+	unchecked, the chunks are spread over one worker per CPU core and several
+	chunks are filled at the same time. The *Stop* button halts both modes
 *	**VRAM chunk map** in the style of the old Windows defragmenter: one block
 	per chunk of the selected device's memory, the block size adapts to the
 	selected chunk size. Blocks are gray while waiting, light blue while the
