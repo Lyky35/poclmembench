@@ -1,8 +1,12 @@
 // Generated from win32/membench_fill.cu with:
-//   nvcc -ptx -arch=compute_75 -O2 membench_fill.cu -o membench_fill.ptx
+//   nvcc -ptx -arch=compute_75 -O2 membench_fill.cu -o membench_fill_compute_75.ptx
 // Do not edit by hand, regenerate instead. Embedded into the binary and
 // JIT-compiled by the NVIDIA driver at runtime (requires Turing+ and a
 // driver from the CUDA 13.x era or newer).
+//
+// The kernel writes make_int4(125,125,125,125) - every 32 bit word of the
+// buffer equals 125 (bytes 7D 00 00 00), the same content the OpenCL and
+// Vulkan kernels produce, so the host reference CRC matches.
 #ifndef CUDAKERNELPTX_H_
 #define CUDAKERNELPTX_H_
 
@@ -27,7 +31,7 @@ static const char *CUDA_FILL_KERNEL_PTX = R"PTX(
 )
 {
 	.reg .pred 	%p<2>;
-	.reg .b32 	%r<8>;
+	.reg .b32 	%r<7>;
 	.reg .b64 	%rd<5>;
 
 
@@ -43,9 +47,8 @@ static const char *CUDA_FILL_KERNEL_PTX = R"PTX(
 	cvta.to.global.u64 	%rd2, %rd1;
 	mul.wide.s32 	%rd3, %r1, 16;
 	add.s64 	%rd4, %rd2, %rd3;
-	mov.u32 	%r6, 0;
-	mov.u32 	%r7, 125;
-	st.global.v4.u32 	[%rd4], {%r7, %r6, %r6, %r6};
+	mov.u32 	%r6, 125;
+	st.global.v4.u32 	[%rd4], {%r6, %r6, %r6, %r6};
 
 $L__BB0_2:
 	ret;
