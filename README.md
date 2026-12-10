@@ -63,9 +63,9 @@ On Windows the project also builds a native GUI frontend, `poclmembench-gui.exe`
 a Win32 application without external UI dependencies:
 
 *	**GPU dropdown** - all detected OpenCL platforms and devices
-*	**backend toggle** - `OpenCL` (any GPU), `CUDA` (NVIDIA only) or `ROCm`
-	(AMD only); options are disabled automatically when the backend is not
-	available on the machine
+*	**backend toggle** - `OpenCL` (any GPU), `CUDA` (NVIDIA only), `ROCm`
+	(AMD only) or `Vulkan` (any Vulkan device); options are disabled
+	automatically when the backend is not available on the machine
 *	**chunk size dropdown** - 16 to 512 MB per chunk
 *	**Run test** button
 *	**VRAM chunk map** in the style of the old Windows defragmenter: one block
@@ -110,6 +110,15 @@ Windows system DLLs.
 *	**ROCm** - implemented on the HIP runtime API, compiled in with
 	`-DPOCLENGBENCH_ENABLE_ROCM=ON` and a HIP SDK (the file must be compiled
 	with `hipcc`); without that option the GUI shows ROCm as unavailable
+*	**Vulkan** - talks to the Vulkan loader (`vulkan-1.dll` on Windows,
+	`libvulkan.so.1` on POSIX), loaded dynamically at runtime, so no Vulkan
+	SDK or vendor driver is needed at build or link time. The fill kernel is
+	embedded as SPIR-V (`win32/membench_fill.comp`, regenerated with
+	`glslangValidator`) and compiled by the driver. Chunks are allocated in
+	device local (VRAM) memory and timed with timestamp queries (host clock
+	as fallback). The automated test `ctest -R vulkan_backend_test` runs the
+	backend end to end and skips when no Vulkan device is present; it also
+	works against software devices like lavapipe
 
 ## Build
 
