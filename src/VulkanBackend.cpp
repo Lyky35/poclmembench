@@ -398,7 +398,7 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer) {
+		const ChunkObserver &observer, int maxChunks) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -652,7 +652,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	// ------------------------------------------------- allocate the chunks
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
+	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
+	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
+		chunkLimit = (unsigned long long) maxChunks;
+	for (unsigned long long i = 0; i < chunkLimit; i++) {
 		VkBufferCreateInfo bc;
 		memset(&bc, 0, sizeof(bc));
 		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -767,7 +770,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	// host side reference content (every int32 word = 125, exactly what the
 	// kernel writes) and expected CRC
-	std::vector<unsigned int> reference((size_t) vectorCount, FILL_VALUE);
+	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
 
 	out << "Running Bench test on:" << props.deviceName << std::endl;

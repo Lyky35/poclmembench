@@ -275,7 +275,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	// host side reference content (every int32 word = 125, exactly what the
 	// kernel's (int4)125 writes) and expected CRC
-	std::vector<unsigned int> reference((size_t) vectorCount, FILL_VALUE);
+	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
 
 	out << "Running Bench test on:" << deviceName << std::endl;
