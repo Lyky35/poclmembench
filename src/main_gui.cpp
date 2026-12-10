@@ -45,7 +45,7 @@ static const int WINDOW_H = 580;
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
 #define WM_APP_LOG       (WM_APP + 2) /** one log line, LPARAM = new std::string* */
 #define WM_APP_DONE      (WM_APP + 3) /** benchmark finished, wParam = result */
-#define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index */
+#define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index, LPARAM = new ChunkResult* */
 #define WM_APP_CHUNKDONE  (WM_APP + 5) /** chunk verified, wParam = index, LPARAM = new ChunkResult* */
 #define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm, bit2 = Vulkan available */
 
@@ -96,6 +96,9 @@ static bool g_logVisible = false;
 
 /** display state of one VRAM chunk block */
 enum ChunkState { CS_IDLE = 0, CS_RUNNING = 1, CS_OK = 2, CS_FAILED = 3 };
+
+/** WM_APP_BACKENDS probe result: bit0 CUDA, bit1 ROCm, bit2 Vulkan present */
+static unsigned g_backendFlags = 0;
 
 static std::vector<ChunkState> g_chunkStates;
 static std::vector<ChunkResult> g_chunkResults;
@@ -249,6 +252,9 @@ static void redrawGrid() {
 	InvalidateRect(g_main, &rc, FALSE);
 }
 
+/** devices of one backend, empty when the backend is not present */
+static std::vector<BackendDeviceInfo> backendDevices(BackendKind kind);
+
 /**
  * (Re)build the chunk map for the selected device and chunk size:
  * all blocks start disabled (gray), results are cleared.
@@ -258,17 +264,29 @@ static void rebuildGrid() {
 	size_t n = 0;
 	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
 	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
+	unsigned long long deviceMem = 0;
 	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
 		const PlatformEntry &pe = g_platforms[p];
-		if (d < (int) pe.devices.size()) {
-			unsigned long mSIZE =
-					(unsigned long) currentChunkMB() * (1024ul * 1024ul);
-			if (mSIZE > 1) {
-				// same formula as OclEngine::AllocBuffers()
-				n = (size_t) (pe.devices[d].globalMem / (mSIZE - 1));
-				if (n > 100000)
-					n = 100000; // sanity cap
-			}
+		if (d < (int) pe.devices.size())
+			deviceMem = pe.devices[d].globalMem;
+	} else {
+		// no OpenCL device selected: fall back to the first device of the
+		// selected backend, CUDA/ROCm/Vulkan work without an OpenCL entry
+		BackendKind backend = selectedBackend();
+		if (backend != BACKEND_OPENCL) {
+			std::vector<BackendDeviceInfo> list = backendDevices(backend);
+			if (!list.empty())
+				deviceMem = list[0].globalMem;
+		}
+	}
+	if (deviceMem > 0) {
+		unsigned long mSIZE =
+				(unsigned long) currentChunkMB() * (1024ul * 1024ul);
+		if (mSIZE > 1) {
+			// same formula as OclEngine::AllocBuffers()
+			n = (size_t) (deviceMem / (mSIZE - 1));
+			if (n > 100000)
+				n = 100000; // sanity cap
 		}
 	}
 	g_chunkStates.assign(n, CS_IDLE);
@@ -376,6 +394,11 @@ static std::string formatChunkDetail(const ChunkResult &r) {
 	s += " - ";
 	s += std::to_string(r.endMB);
 	s += " MB\n";
+	if (r.phase == CHUNK_STARTED) {
+		// the chunk is being benchmarked right now, there is no result yet
+		s += "Status:     pending";
+		return s;
+	}
 	if (r.speedGbs > 0) {
 		snprintf(buf, sizeof(buf), "Speed:      %.2f GByte/s\n", r.speedGbs);
 		s += buf;
@@ -507,7 +530,8 @@ struct BenchJob {
  * Map the OpenCL device selected in the dropdown to a device index of the
  * CUDA/ROCm backend by name, fallback to the first device of that backend.
  */
-static int mapDeviceIndex(BackendKind kind, const std::string &name) {
+/** devices of one backend, empty when the backend is not present */
+static std::vector<BackendDeviceInfo> backendDevices(BackendKind kind) {
 	std::vector<BackendDeviceInfo> list;
 	if (kind == BACKEND_CUDA)
 		list = cudaBackend::enumerate();
@@ -515,6 +539,11 @@ static int mapDeviceIndex(BackendKind kind, const std::string &name) {
 		list = rocmBackend::enumerate();
 	else if (kind == BACKEND_VULKAN)
 		list = vulkanBackend::enumerate();
+	return list;
+}
+
+static int mapDeviceIndex(BackendKind kind, const std::string &name) {
+	std::vector<BackendDeviceInfo> list = backendDevices(kind);
 	for (size_t i = 0; i < list.size(); i++)
 		if (list[i].name == name)
 			return (int) i;
@@ -531,7 +560,10 @@ static DWORD WINAPI benchThread(LPVOID param) {
 	// per chunk observer shared by all backends, drives the VRAM grid
 	ChunkObserver observer = [hwnd](const ChunkResult &r) {
 		if (r.phase == CHUNK_STARTED) {
-			PostMessageA(hwnd, WM_APP_CHUNKSTART, r.index, 0);
+			// send the chunk metadata (index, MB range) along with the start
+			// so the detail popup can show it as "pending" while it runs
+			PostMessageA(hwnd, WM_APP_CHUNKSTART, r.index,
+					(LPARAM) new ChunkResult(r));
 		} else {
 			PostMessageA(hwnd, WM_APP_CHUNKDONE, r.index,
 					(LPARAM) new ChunkResult(r));
@@ -641,7 +673,9 @@ static void fillPlatformCombo() {
 		setStatus("Ready");
 		rebuildGrid();
 	} else {
-		EnableWindow(g_runButton, FALSE);
+		// no OpenCL platform: a present CUDA/ROCm/Vulkan backend can still
+		// run the test, so keep Run enabled when the probe found one
+		EnableWindow(g_runButton, (g_backendFlags & 7) != 0);
 		setStatus("No OpenCL platforms found");
 	}
 }
@@ -653,7 +687,10 @@ static void startBenchmark() {
 		return;
 	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
 	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
-	if (p == CB_ERR || d == CB_ERR) {
+	BackendKind backend = selectedBackend();
+	if ((p == CB_ERR || d == CB_ERR) && backend == BACKEND_OPENCL) {
+		// OpenCL needs an explicit device; the other backends fall back to
+		// their first device when nothing is selected
 		setStatus("Select a platform and a device first");
 		return;
 	}
@@ -663,7 +700,6 @@ static void startBenchmark() {
 	if (chunkMB <= 0)
 		chunkMB = CHUNK_SIZE_DEFAULT;
 
-	BackendKind backend = selectedBackend();
 	g_running = true;
 	EnableWindow(g_runButton, FALSE);
 	setLogVisible(true);
@@ -846,6 +882,14 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			setLogVisible(!g_logVisible);
 			return 0;
 		}
+		if (id == ID_RADIO_OPENCL || id == ID_RADIO_CUDA
+				|| id == ID_RADIO_ROCM || id == ID_RADIO_VULKAN) {
+			// the chunk map is sized from the selected backend's device
+			// memory, so it has to be rebuilt when the backend changes
+			if (!g_running)
+				rebuildGrid();
+			return 0;
+		}
 		if (id == ID_PLATFORM_COMBO && code == CBN_SELCHANGE) {
 			fillDeviceCombo((int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0,
 					0));
@@ -889,13 +933,19 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		EnableWindow(g_radioCuda, (wParam & 1) != 0);
 		EnableWindow(g_radioRocm, (wParam & 2) != 0);
 		EnableWindow(g_radioVulkan, (wParam & 4) != 0);
+		g_backendFlags = (unsigned) wParam;
+		// Run stays possible when a non-OpenCL backend is present even if
+		// this machine has no OpenCL platform at all
+		EnableWindow(g_runButton, (wParam & 7) != 0 || !g_platforms.empty());
 		return 0;
 	}
 
 	case WM_APP_CHUNKSTART: {
+		std::unique_ptr<ChunkResult> result((ChunkResult *) lParam);
 		size_t i = (size_t) wParam;
 		if (i < g_chunkStates.size()) {
 			g_chunkStates[i] = CS_RUNNING;
+			g_chunkResults[i] = *result;
 			redrawGrid();
 		}
 		return 0;
