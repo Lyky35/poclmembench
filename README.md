@@ -57,6 +57,60 @@ Chunk:   1 ( 128- 256)MB Speed: 90.35 GByte/s crc:0x05ec52d1 artifacts:2(first@1
 RESULT: FAILED (1/2 chunks with crc/error/artifact problems)
 ```
 
+## Windows GUI (2.0)
+
+On Windows the project also builds a native GUI frontend, `poclmembench-gui.exe`,
+a Win32 application without external UI dependencies:
+
+*	**GPU dropdown** - all detected OpenCL platforms and devices
+*	**backend toggle** - `OpenCL` (any GPU), `CUDA` (NVIDIA only) or `ROCm`
+	(AMD only); options are disabled automatically when the backend is not
+	available on the machine
+*	**chunk size dropdown** - 16 to 512 MB per chunk
+*	**Run test** button
+*	**VRAM chunk map** in the style of the old Windows defragmenter: one block
+	per chunk of the selected device's memory, the block size adapts to the
+	selected chunk size. Blocks are gray while waiting, light blue while the
+	chunk is benchmarked, green when the chunk verified OK and red when it
+	failed. Clicking a block shows the details you would get in the console:
+	speed, CRC vs. expected, artifact count/position, OpenCL error and the
+	OK/FAILED verdict
+*	**log window** - collapsed by default, toggled with the *Log* button; it
+	shows the same output the console tool produces
+
+### Building the GUI
+
+With CMake on Windows (the GUI needs only the OpenCL headers/loader, Boost is
+required for the CLI target only):
+
+```sh
+cmake -B build
+cmake --build build --config Release
+```
+
+Cross-building from Linux with mingw-w64:
+
+```sh
+./win32/build-gui.sh
+```
+
+The script generates the mingw import library for `OpenCL.dll` from
+`win32/OpenCL.def` and links the exe statically, so the only runtime
+dependencies are `OpenCL.dll` (shipped with every GPU driver) and the usual
+Windows system DLLs.
+
+### Backend notes
+
+*	**OpenCL** - default, works on every GPU with an OpenCL driver
+*	**CUDA** - the fill kernel is embedded as PTX text and JIT compiled by the
+	NVIDIA driver at runtime (no CUDA toolkit needed at build or run time);
+	requires an NVIDIA Turing or newer GPU and a driver from the CUDA 13.x
+	era or newer. Regenerate the PTX with `win32/membench_fill.cu` when the
+	kernel changes
+*	**ROCm** - implemented on the HIP runtime API, compiled in with
+	`-DPOCLENGBENCH_ENABLE_ROCM=ON` and a HIP SDK (the file must be compiled
+	with `hipcc`); without that option the GUI shows ROCm as unavailable
+
 ## Build
 
 This project uses [CMake] and needs a C++11 compiler, Boost (*program_options*)

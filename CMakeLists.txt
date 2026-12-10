@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.7)
 project(poclmembench)
 
-set (poclmembench_VERSION_MAJOR 0)
-set (poclmembench_VERSION_MINOR 93)
+set (poclmembench_VERSION_MAJOR 2)
+set (poclmembench_VERSION_MINOR 0)
 
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -18,6 +18,7 @@ configure_file (
 # The CLI frontend needs Boost program_options; the GUI does not.
 SET(Boost_USE_STATIC_LIBS ON)
 find_package(Boost QUIET COMPONENTS program_options)
+include_directories(${Boost_INCLUDE_DIRS} lib/embed-resource ${PROJECT_BINARY_DIR})
 
 if(Boost_FOUND)
 	add_executable(poclmembench src/main.cpp src/OclEngine.cpp src/ProgramOptions.cpp)
