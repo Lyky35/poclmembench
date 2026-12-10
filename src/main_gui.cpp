@@ -43,6 +43,7 @@ static const int WINDOW_H = 580;
 #define ID_STATUS         110
 #define ID_RADIO_VULKAN   111
 #define ID_LAZY_CHECK    112
+#define ID_LAZY_WARN    113
 
 // custom window messages
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
@@ -90,6 +91,8 @@ static HWND g_chunkCombo = NULL;
 static HWND g_runButton = NULL;
 static HWND g_logButton = NULL;
 static HWND g_lazyCheck = NULL;
+static HWND g_lazyWarning = NULL;
+static HFONT g_warnFont = NULL;
 static HWND g_logEdit = NULL;
 static HWND g_status = NULL;
 static HFONT g_logFont = NULL;
@@ -849,8 +852,15 @@ static void createControls(HWND hwnd) {
 	// --- lazy chunking checkbox, bottom row above the status bar
 	g_lazyCheck = makeControl("BUTTON",
 			"Lazy chunking (standard: one chunk at a time)",
-			BS_AUTOCHECKBOX, 12, 500, 460, 20, hwnd, ID_LAZY_CHECK, uiFont);
+			BS_AUTOCHECKBOX, 12, 500, 360, 20, hwnd, ID_LAZY_CHECK, uiFont);
 	SendMessageA(g_lazyCheck, BM_SETCHECK, BST_CHECKED, 0);
+	/** red owner-drawn warning at the end of the row - plain statics
+	 * cannot carry a colour, so it paints itself in WM_DRAWITEM */
+	g_warnFont = makeFont("Segoe UI", 9, true, VARIABLE_PITCH | FF_SWISS);
+	g_lazyWarning = makeControl("STATIC",
+			"[EXPERIMENTAL: UNCHECKING CAN CRASH YOUR SYSTEM]",
+			SS_OWNERDRAW | SS_NOPREFIX, 380, 500, 380, 20, hwnd,
+			ID_LAZY_WARN, g_warnFont);
 
 	// --- log window (hidden until toggled)
 	g_logEdit = makeControl("EDIT", "",
@@ -896,10 +906,37 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		// the lazy chunking checkbox sits in the bottom row above the
 		// status bar
 		if (g_lazyCheck)
-			MoveWindow(g_lazyCheck, 12, rc.bottom - 24 - 26, 460, 20, TRUE);
+			MoveWindow(g_lazyCheck, 12, rc.bottom - 24 - 26, 360, 20, TRUE);
+		// the warning sits right-aligned at the end of the same row
+		if (g_lazyWarning)
+			MoveWindow(g_lazyWarning, rc.right - 380 - 12,
+					rc.bottom - 24 - 26, 380, 20, TRUE);
 		// the console log stretches with the client area
 		layoutLog(hwnd);
 		return 0;
+	}
+
+	case WM_DRAWITEM: {
+		/** the red experimental warning next to the lazy chunking
+		 * checkbox owns its painting */
+		DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *) lParam;
+		if (dis->CtlID == ID_LAZY_WARN) {
+			HDC dc = dis->hDC;
+			HGDIOBJ oldFont = NULL;
+			COLORREF oldColor;
+			SetBkMode(dc, TRANSPARENT);
+			if (g_warnFont)
+				oldFont = SelectObject(dc, g_warnFont);
+			oldColor = SetTextColor(dc, RGB(220, 0, 0));
+			DrawTextA(dc, "[EXPERIMENTAL: UNCHECKING CAN CRASH YOUR "
+					"SYSTEM]", -1, &dis->rcItem,
+					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+			SetTextColor(dc, oldColor);
+			if (oldFont)
+				SelectObject(dc, oldFont);
+			return TRUE;
+		}
+		break;
 	}
 
 	case WM_GETMINMAXINFO: {

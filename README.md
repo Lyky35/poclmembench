@@ -71,7 +71,9 @@ a Win32 application without external UI dependencies:
 *	**Lazy chunking** checkbox in the bottom row, checked by default - checked,
 	the chunks are benchmarked one at a time in order (the standard behaviour);
 	unchecked, the chunks are spread over one worker per CPU core and several
-	chunks are filled at the same time. The *Stop* button halts both modes
+	chunks are filled at the same time. A red note next to the checkbox
+	marks the parallel mode as experimental. The *Stop* button halts both
+	modes
 *	**VRAM chunk map** in the style of the old Windows defragmenter: one block
 	per chunk of the selected device's memory, the block size adapts to the
 	selected chunk size. Blocks are gray while waiting, light blue while the
