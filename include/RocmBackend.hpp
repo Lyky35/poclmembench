@@ -7,15 +7,16 @@
 /**
  * ROCm (AMD GPU) memory benchmark backend.
  *
- * Implemented on top of the HIP runtime API. HIP is only available with the
- * ROCm/HIP SDK installed, so this backend is compiled in only when the build
- * is configured with -DPOCLENGBENCH_ENABLE_ROCM=ON (and hipcc as compiler).
- * Without that, all functions report "not available" and the GUI disables
- * the ROCm option.
+ * Implemented on top of the HIP runtime API, which is loaded dynamically at
+ * runtime (amdhip64.dll on Windows, libamdhip64.so on Linux): no HIP SDK and
+ * no hipcc needed to build poclmembench. On systems without the AMD ROCm
+ * runtime the backend reports "not available" and the GUI disables the ROCm
+ * option.
  */
 namespace rocmBackend {
 
-/** true when the backend was compiled in (HIP SDK present at build time) */
+/** true when the backend is usable at all (always true: the runtime is
+ * loaded dynamically) */
 bool compiledIn();
 
 /** true when the HIP runtime is usable and at least one AMD GPU is present */

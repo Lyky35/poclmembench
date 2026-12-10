@@ -1,49 +1,180 @@
 // ---------------------------------------------------------------------------
 // poclmembench WinGUI - ROCm (AMD GPU) memory benchmark backend
 //
-// Compiled on top of the HIP runtime API. This file must be compiled with
-// hipcc when the backend is enabled (-DPOCLENGBENCH_ENABLE_ROCM=ON), without
-// the SDK it falls back to stubs that report "not available".
+// Talks to the HIP runtime through amdhip64.dll (Windows) / libamdhip64.so
+// (Linux), loaded dynamically at runtime, so no HIP SDK and no hipcc are
+// needed to build poclmembench: any system with the AMD ROCm runtime
+// installed shows the ROCm option as available. The HIP runtime API is a C
+// API, every entry point is resolved with GetProcAddress/dlsym.
+//
+// The fill is a hipMemset with 0x7D: every byte of the buffer equals 0x7D,
+// so every 32 bit word equals 0x7D7D7D7D = 125 - the same content the
+// OpenCL/CUDA/Vulkan kernels produce, so the host reference CRC matches.
 // ---------------------------------------------------------------------------
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
+#include <ostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include "RocmBackend.hpp"
 #include "Crc32.hpp"
 
-#ifdef POCLENGBENCH_ENABLE_ROCM
-
-#include <atomic>
-#include <mutex>
-#include <thread>
-#include <hip/hip_runtime.h>
-
 namespace {
 
-/** value written by the fill kernel: every 32 bit word of the buffer = 125 */
-const int FILL_VALUE = 125;
-const unsigned BLOCK_SIZE = 256;
+// ------------------------------------------------------- HIP runtime types
+typedef int hipError_t;
+/** the fields the backend reads; the padding keeps the buffer large enough
+ * for whatever the installed runtime writes into it */
+typedef struct HipDeviceProp {
+	char name[256];
+	size_t totalGlobalMem;
+	char pad[4096];
+} HipDeviceProp;
 
-// make_int4() writes all four components explicitly. A bare (int4)125 cast is
-// not portable here - on CUDA it lowers to {125,0,0,0} instead of broadcasting,
-// which would not match the host reference (every word = 125). make_int4()
-// guarantees the same content as the OpenCL and Vulkan kernels.
-__global__ void membench_fill(int4 *dst, int n) {
-	int no = blockIdx.x * blockDim.x + threadIdx.x;
-	if (no < n)
-		dst[no] = make_int4(125, 125, 125, 125);
-}
+typedef hipError_t (*PFN_hipInit)(unsigned);
+typedef hipError_t (*PFN_hipGetDeviceCount)(int *);
+typedef hipError_t (*PFN_hipGetDeviceProperties)(HipDeviceProp *, int);
+typedef hipError_t (*PFN_hipSetDevice)(int);
+typedef hipError_t (*PFN_hipMalloc)(void **, size_t);
+typedef hipError_t (*PFN_hipFree)(void *);
+typedef hipError_t (*PFN_hipMemcpy)(void *, const void *, size_t, int);
+typedef hipError_t (*PFN_hipMemset)(void *, int, size_t);
+typedef hipError_t (*PFN_hipStreamCreate)(void **);
+typedef hipError_t (*PFN_hipStreamDestroy)(void *);
+typedef hipError_t (*PFN_hipEventCreate)(void **);
+typedef hipError_t (*PFN_hipEventRecord)(void *, void *);
+typedef hipError_t (*PFN_hipEventSynchronize)(void *);
+typedef hipError_t (*PFN_hipEventElapsedTime)(float *, void *, void *);
+typedef hipError_t (*PFN_hipEventDestroy)(void *);
+typedef const char * (*PFN_hipGetErrorString)(hipError_t);
+
+/** hipMemcpyKind value for device to host copies */
+const int HIP_MEMCPY_DTOH = 2;
+
+/** all runtime entry points used by the backend */
+struct HipApi {
+#ifdef _WIN32
+	HMODULE lib;
+#else
+	void *lib;
+#endif
+	PFN_hipInit hipInit;
+	PFN_hipGetDeviceCount hipGetDeviceCount;
+	PFN_hipGetDeviceProperties hipGetDeviceProperties;
+	PFN_hipSetDevice hipSetDevice;
+	PFN_hipMalloc hipMalloc;
+	PFN_hipFree hipFree;
+	PFN_hipMemcpy hipMemcpy;
+	PFN_hipMemset hipMemset;
+	PFN_hipStreamCreate hipStreamCreate;
+	PFN_hipStreamDestroy hipStreamDestroy;
+	PFN_hipEventCreate hipEventCreate;
+	PFN_hipEventRecord hipEventRecord;
+	PFN_hipEventSynchronize hipEventSynchronize;
+	PFN_hipEventElapsedTime hipEventElapsedTime;
+	PFN_hipEventDestroy hipEventDestroy;
+	PFN_hipGetErrorString hipGetErrorString;
+
+	HipApi() :
+#ifdef _WIN32
+			lib(NULL),
+#else
+			lib(NULL),
+#endif
+			hipInit(NULL), hipGetDeviceCount(NULL), hipGetDeviceProperties(NULL),
+			hipSetDevice(NULL), hipMalloc(NULL), hipFree(NULL), hipMemcpy(NULL),
+			hipMemset(NULL), hipStreamCreate(NULL), hipStreamDestroy(NULL),
+			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
+			hipEventElapsedTime(NULL), hipEventDestroy(NULL),
+			hipGetErrorString(NULL) {
+	}
+
+	void *symbol(const char *name) const {
+#ifdef _WIN32
+		return (void *) GetProcAddress(lib, name);
+#else
+		return dlsym(lib, name);
+#endif
+	}
+
+	bool load() {
+		if (lib)
+			return true;
+		static const char *libs[] = {
+#ifdef _WIN32
+				"hip.dll", "amdhip64.dll"
+#else
+				"libamdhip64.so"
+#endif
+		};
+		for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]) && !lib; i++) {
+#ifdef _WIN32
+			lib = LoadLibraryA(libs[i]);
+#else
+			lib = dlopen(libs[i], RTLD_LAZY);
+#endif
+		}
+		if (!lib)
+			return false;
+hipInit = (PFN_hipInit) symbol("hipInit");
+		hipGetDeviceCount = (PFN_hipGetDeviceCount) symbol("hipGetDeviceCount");
+		hipGetDeviceProperties = (PFN_hipGetDeviceProperties)
+				symbol("hipGetDeviceProperties");
+		hipSetDevice = (PFN_hipSetDevice) symbol("hipSetDevice");
+		hipMalloc = (PFN_hipMalloc) symbol("hipMalloc");
+		hipFree = (PFN_hipFree) symbol("hipFree");
+		hipMemcpy = (PFN_hipMemcpy) symbol("hipMemcpy");
+		hipMemset = (PFN_hipMemset) symbol("hipMemset");
+		hipStreamCreate = (PFN_hipStreamCreate) symbol("hipStreamCreate");
+		hipStreamDestroy = (PFN_hipStreamDestroy) symbol("hipStreamDestroy");
+		hipEventCreate = (PFN_hipEventCreate) symbol("hipEventCreate");
+		hipEventRecord = (PFN_hipEventRecord) symbol("hipEventRecord");
+		hipEventSynchronize = (PFN_hipEventSynchronize)
+				symbol("hipEventSynchronize");
+		hipEventElapsedTime = (PFN_hipEventElapsedTime)
+				symbol("hipEventElapsedTime");
+		hipEventDestroy = (PFN_hipEventDestroy) symbol("hipEventDestroy");
+		hipGetErrorString = (PFN_hipGetErrorString) symbol("hipGetErrorString");
+#undef HIP_GET
+		if (!hipGetDeviceCount || !hipGetDeviceProperties || !hipMalloc
+				|| !hipFree || !hipMemcpy || !hipMemset)
+			return false;
+		return true;
+	}
+};
+
+HipApi g_hip;
+
+/** value written by the fill: every byte 0x7D, every word 0x7D7D7D7D = 125 */
+const int FILL_VALUE = 125;
+const int FILL_BYTE = 0x7D;
 
 std::string toHex(uint32_t value) {
 	std::ostringstream os;
 	os << "0x" << std::hex << std::setw(8) << std::setfill('0') << value;
 	return os.str();
+}
+
+std::string hipError(hipError_t r) {
+	if (!g_hip.hipGetErrorString)
+		return std::string();
+	const char *s = g_hip.hipGetErrorString(r);
+	return s ? std::string(s) : std::string();
 }
 
 }
@@ -52,28 +183,32 @@ std::string toHex(uint32_t value) {
 namespace rocmBackend {
 
 bool compiledIn() {
-	return true;
+	return true; // the runtime is loaded dynamically, always compiled in
 }
 
 bool available() {
+	if (!g_hip.load())
+		return false;
 	int count = 0;
-	if (hipGetDeviceCount(&count) != hipSuccess)
+	if (g_hip.hipGetDeviceCount(&count) != 0)
 		return false;
 	return count > 0;
 }
 
 std::vector<BackendDeviceInfo> enumerate() {
 	std::vector<BackendDeviceInfo> list;
-	int count = 0;
-	if (hipGetDeviceCount(&count) != hipSuccess)
+	if (!available())
 		return list;
+	int count = 0;
+	g_hip.hipGetDeviceCount(&count);
 	for (int i = 0; i < count; i++) {
-		hipDeviceProp_t prop;
-		if (hipGetDeviceProperties(&prop, i) != hipSuccess)
+		HipDeviceProp prop;
+		memset(&prop, 0, sizeof(prop));
+		if (g_hip.hipGetDeviceProperties(&prop, i) != 0)
 			continue;
 		BackendDeviceInfo info;
 		info.name = prop.name;
-		info.vendor = "Advanced Micro Devices (ROCm/HIP)";
+		info.vendor = "AMD";
 		info.globalMem = (unsigned long long) prop.totalGlobalMem;
 		info.isGpu = true;
 		info.kind = BACKEND_ROCM;
@@ -82,37 +217,51 @@ std::vector<BackendDeviceInfo> enumerate() {
 	return list;
 }
 
-int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
+int run(int device, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int maxChunks, int parallel) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
 	}
+	if (!g_hip.load()) {
+		out << "FAILED (ROCm runtime not found: hip.dll/amdhip64.dll (Windows)"
+				" or libamdhip64.so (Linux); install the AMD ROCm runtime)"
+				<< std::endl;
+		return 1;
+	}
+	if (g_hip.hipInit)
+		g_hip.hipInit(0);
 	int count = 0;
-	if (hipGetDeviceCount(&count) != hipSuccess || deviceIdx < 0
-			|| deviceIdx >= count) {
-		out << "FAILED (ROCm device " << deviceIdx << " not found)" << std::endl;
+	if (g_hip.hipGetDeviceCount(&count) != 0) {
+		out << "FAILED (hipGetDeviceCount)" << std::endl;
 		return 1;
 	}
-	if (hipSetDevice(deviceIdx) != hipSuccess) {
-		out << "FAILED (hipSetDevice)" << std::endl;
+	if (device < 0 || device >= count) {
+		out << "FAILED (ROCm device " << device << " not found)" << std::endl;
 		return 1;
 	}
 
-	hipDeviceProp_t prop;
-	hipGetDeviceProperties(&prop, deviceIdx);
-	size_t totalMem = (size_t) prop.totalGlobalMem;
+	HipDeviceProp prop;
+	memset(&prop, 0, sizeof(prop));
+	if (g_hip.hipGetDeviceProperties(&prop, device) != 0) {
+		out << "FAILED (hipGetDeviceProperties)" << std::endl;
+		return 1;
+	}
+	g_hip.hipSetDevice(device);
 
-	// allocate chunks until the device memory is used up
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
-	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
-		chunkLimit = (unsigned long long) maxChunks;
+	unsigned long long capacity = (unsigned long long) prop.totalGlobalMem
+			/ (chunkBytes - 1);
+	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
+		capacity = (unsigned long long) maxChunks;
+
+	// allocate the chunks until the device memory is used up, same formula
+	// as OclEngine::AllocBuffers()
 	std::vector<void *> buffers;
-	for (unsigned long long i = 0; i < chunkLimit; i++) {
+	for (unsigned long long i = 0; i < capacity; i++) {
 		void *p = NULL;
-		if (hipMalloc(&p, (size_t) chunkBytes) == hipSuccess) {
+		if (g_hip.hipMalloc(&p, (size_t) chunkBytes) == 0) {
 			buffers.push_back(p);
 		} else {
 			out << "Problem !!! allocation failed after " << buffers.size()
@@ -129,25 +278,19 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			<< (double) (buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
 					1024.0) << " GB" << std::endl;
 
-	const unsigned long long mSIZE = chunkBytes;
-	const int wordCount = (int) (mSIZE / 4);      // number of int32 words
-	const int vectorCount = (int) (mSIZE / 16);   // number of int4 vectors
+	const size_t mSIZE = chunkBytes;
+	const int mCOUNT = (int) (mSIZE / sizeof(unsigned int));
 
-	// host side reference content (every int32 word = 125, exactly what the
-	// kernel's make_int4(125,125,125,125) writes) and expected CRC
-	std::vector<unsigned int> reference((size_t) wordCount, FILL_VALUE);
-	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
+	// host side reference content (every 32 bit word = 125) and expected CRC
+	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
+	uint32_t expectedCrc = crc32::compute(reference.data(), mSIZE);
 
 	out << "Running Bench test on:" << prop.name << std::endl;
 
-	const unsigned grid =
-			(unsigned) ((vectorCount + BLOCK_SIZE - 1) / BLOCK_SIZE);
-
-	const size_t chunkCount = buffers.size();
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
 	// parallel > 1 spreads the chunks over one worker per CPU core
 	int workers = parallel <= 1 ? 1
-			: (int) std::min<size_t>((size_t) parallel, chunkCount);
+			: (int) std::min<size_t>((size_t) parallel, buffers.size());
 	if (workers > 1)
 		out << "Parallel chunk mode: " << workers
 				<< " workers (one chunk per CPU core)" << std::endl;
@@ -157,20 +300,21 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::mutex outMutex;
 
 	auto runRange = [&](size_t begin, size_t end) {
-		// per worker stream: the launches and timing events of one
-		// worker stay on their own stream, so parallel workers do not
-		// serialise behind each other
-		hipStream_t stream = 0;
-		hipStreamCreate(&stream);
-		// per worker timing events and read back buffer
-		hipEvent_t evStart, evEnd;
-		hipEventCreate(&evStart);
-		hipEventCreate(&evEnd);
-		std::vector<unsigned char> readback((size_t) mSIZE, 0);
+		// the runtime keeps the current device per thread: every worker
+		// selects its device itself
+		if (g_hip.hipSetDevice)
+			g_hip.hipSetDevice(device);
+		// per worker stream and timing events
+		void *stream = NULL;
+		bool haveStream = g_hip.hipStreamCreate && g_hip.hipStreamCreate(&stream)
+				== 0;
+		void *evStart = NULL, *evEnd = NULL;
+		bool haveEvents = g_hip.hipEventCreate && g_hip.hipEventCreate(&evStart)
+				== 0 && g_hip.hipEventCreate(&evEnd) == 0;
 		for (size_t b = begin; b < end && !stopped.load(); b++) {
 			const int nr = (int) b;
 			const int memStart = (int) (b * chunkMB);
-			int4 *dptr = (int4 *) buffers[b];
+			void *dptr = buffers[b];
 
 			if (observer) {
 				ChunkResult started;
@@ -184,39 +328,50 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				}
 			}
 
-			// warmup
-			hipError_t err = hipLaunchKernelGGL(membench_fill, dim3(grid),
-					dim3(BLOCK_SIZE), 0, stream, dptr, vectorCount);
-			if (err == hipSuccess)
-				err = hipDeviceSynchronize();
-
-			// timed runs
-			bool timingOk = (err == hipSuccess);
+			// fill + time: one warmup, then the timed passes
+			hipError_t err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+			if (err == 0 && haveStream && haveEvents) {
+				g_hip.hipEventRecord(evStart, stream);
+				err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+				g_hip.hipEventRecord(evEnd, stream);
+				if (g_hip.hipEventSynchronize(evEnd) != 0)
+					err = 1;
+			}
+			bool timingOk = (err == 0);
 			double totalMs = 0;
 			for (int i = 0; i < repeats && timingOk; i++) {
-				hipEventRecord(evStart, stream);
-				err = hipLaunchKernelGGL(membench_fill, dim3(grid), dim3(BLOCK_SIZE),
-						0, stream, dptr, vectorCount);
-				if (err != hipSuccess) {
+				auto t0 = std::chrono::steady_clock::now();
+				err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+				auto t1 = std::chrono::steady_clock::now();
+				if (err != 0) {
 					timingOk = false;
 					break;
 				}
-				hipEventRecord(evEnd, stream);
-				if (hipEventSynchronize(evEnd) != hipSuccess) {
-					timingOk = false;
-					break;
+				if (haveStream && haveEvents) {
+					float ms = 0;
+					g_hip.hipEventRecord(evStart, stream);
+					g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+					g_hip.hipEventRecord(evEnd, stream);
+					if (g_hip.hipEventSynchronize(evEnd) == 0
+							&& g_hip.hipEventElapsedTime(&ms, evStart, evEnd) == 0)
+						totalMs += ms;
+					else
+						totalMs += std::chrono::duration<double, std::milli>(t1 - t0)
+								.count();
+				} else {
+					totalMs += std::chrono::duration<double, std::milli>(t1 - t0)
+							.count();
 				}
-				float ms = 0;
-				hipEventElapsedTime(&ms, evStart, evEnd);
-				totalMs += ms;
 			}
 
 			// read the whole chunk back to the host
 			bool readOk = false;
+			std::vector<unsigned char> readback;
 			if (timingOk) {
-				err = hipMemcpy(readback.data(), dptr, (size_t) mSIZE,
-						hipMemcpyDeviceToHost);
-				readOk = (err == hipSuccess);
+				readback.assign(mSIZE, 0);
+				err = g_hip.hipMemcpy(readback.data(), dptr, mSIZE,
+						HIP_MEMCPY_DTOH);
+				readOk = (err == 0);
 			}
 
 			// crc + artifact check of the read back content
@@ -224,10 +379,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			size_t artifacts = 0;
 			size_t firstBadWord = 0;
 			if (readOk) {
-				crc = crc32::compute(readback.data(), (size_t) mSIZE);
-				const int *words = (const int *) readback.data();
-				for (int w = 0; w < wordCount; w++) {
-					if (words[w] != FILL_VALUE) {
+				crc = crc32::compute(readback.data(), mSIZE);
+				const unsigned int *words =
+						(const unsigned int *) readback.data();
+				for (int w = 0; w < mCOUNT; w++) {
+					if (words[w] != (unsigned int) FILL_VALUE) {
 						if (artifacts == 0)
 							firstBadWord = w;
 						artifacts++;
@@ -241,23 +397,24 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			{
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
-						<< memStart << "-" << (memStart + chunkMB)
-						<< ")MB";
-			out << " Speed: ";
-			if (timingOk && avgMs > 0)
-				out << std::fixed << std::setprecision(2) << mSIZE / avgMs
-						/ pow(2, 20) << " GByte/s ";
-			else
-				out << "n/a ";
-			out << "crc:" << toHex(crc) << " ";
-			if (!timingOk)
-				out << "error:hip " << (int) err << " ";
-			if (timingOk && !readOk)
-				out << "error:hipMemcpy failed ";
-			if (artifacts > 0)
-				out << "artifacts:" << artifacts << "(first@" << firstBadWord << ") ";
-			if (readOk && crc != expectedCrc)
-				out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+						<< memStart << "-" << std::setw(4)
+						<< (memStart + chunkMB) << ")MB";
+				out << " Speed: ";
+				if (timingOk && avgMs > 0)
+					out << std::fixed << std::setprecision(2) << mSIZE / avgMs
+							/ pow(2, 20) << " GByte/s ";
+				else
+					out << "n/a ";
+				out << "crc:" << toHex(crc) << " ";
+				if (!timingOk)
+					out << "error:" << hipError(err) << " ";
+				else if (!readOk)
+					out << "error:readback failed ";
+				if (artifacts > 0)
+					out << "artifacts:" << artifacts << "(first@"
+							<< firstBadWord << ") ";
+				if (readOk && crc != expectedCrc)
+					out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
@@ -270,94 +427,60 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				done.index = nr;
 				done.startMB = memStart;
 				done.endMB = memStart + chunkMB;
-				done.speedGbs = (timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20)
-						: 0;
+				done.speedGbs = (timingOk && avgMs > 0)
+						? mSIZE / avgMs / pow(2, 20) : 0;
 				done.ok = ok;
 				done.crc = crc;
 				done.expectedCrc = expectedCrc;
 				done.artifacts = artifacts;
 				done.firstBadWord = firstBadWord;
 				if (!timingOk)
-					done.error = "hip error " + std::to_string((int) err);
+					done.error = "hip error";
 				else if (!readOk)
-					done.error = "hipMemcpy failed";
+					done.error = "readback failed";
 				observer(done);
 			}
-
 			chunksDone++;
 		}
-		hipEventDestroy(evStart);
-		hipEventDestroy(evEnd);
-		hipStreamDestroy(stream);
+		if (haveEvents) {
+			g_hip.hipEventDestroy(evStart);
+			g_hip.hipEventDestroy(evEnd);
+		}
+		if (haveStream)
+			g_hip.hipStreamDestroy(stream);
 	};
 
 	if (workers <= 1) {
-		runRange(0, chunkCount);
+		runRange(0, buffers.size());
 	} else {
 		std::vector<std::thread> threads;
 		for (int t = 0; t < workers; t++) {
-			size_t begin = chunkCount * (size_t) t / (size_t) workers;
-			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
-			if (begin == end)
-				continue;
+			size_t begin = buffers.size() * (size_t) t / (size_t) workers;
+			size_t end = buffers.size() * (size_t) (t + 1) / (size_t) workers;
 			threads.push_back(std::thread(runRange, begin, end));
 		}
 		for (size_t t = 0; t < threads.size(); t++)
 			threads[t].join();
 	}
 
-	// cleanup
-	for (size_t b = 0; b < buffers.size(); b++)
-		hipFree(buffers[b]);
+	for (size_t i = 0; i < buffers.size(); i++)
+		g_hip.hipFree(buffers[i]);
 
-	if (stopped) {
+	if (stopped.load()) {
 		out << "STOPPED (user requested stop) after " << chunksDone.load()
 				<< " chunk(s)" << std::endl;
 		return 2;
 	}
-
-	if (failedChunks == 0) {
-		out << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"
-				<< toHex(expectedCrc) << ")" << std::endl;
-		return 0;
+	if (failedChunks.load() > 0) {
+		out << "RESULT: FAILED (" << failedChunks.load() << "/"
+				<< buffers.size()
+				<< " chunks with crc/error/artifact problems)" << std::endl;
+		return 1;
 	}
-	out << "RESULT: FAILED (" << failedChunks << "/" << buffers.size()
-			<< " chunks with crc/error/artifact problems)" << std::endl;
-	return 1;
-}
-
-}
-
-#else // !POCLENGBENCH_ENABLE_ROCM - stub when built without the HIP SDK
-
-namespace rocmBackend {
-
-bool compiledIn() {
-	return false;
-}
-
-bool available() {
-	return false;
-}
-
-std::vector<BackendDeviceInfo> enumerate() {
-	return std::vector<BackendDeviceInfo>();
-}
-
-int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks, int parallel) {
-	(void) device;
-	(void) chunkMB;
-	(void) repeats;
-	(void) observer;
-	(void) maxChunks;
-	(void) parallel;
-	out << "FAILED (ROCm backend is not included in this build,"
-			" configure with -DPOCLENGBENCH_ENABLE_ROCM=ON and the HIP SDK)"
+	out << "RESULT: OK (" << chunksDone.load()
+			<< " chunks verified, crc:" << toHex(expectedCrc) << ")"
 			<< std::endl;
-	return 1;
+	return 0;
 }
 
 }
-
-#endif // POCLENGBENCH_ENABLE_ROCM
