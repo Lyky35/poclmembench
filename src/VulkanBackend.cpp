@@ -1,0 +1,1010 @@
+// ---------------------------------------------------------------------------
+// poclmembench WinGUI - Vulkan memory benchmark backend
+//
+// Talks to the Vulkan loader which is loaded dynamically at runtime
+// (vulkan-1.dll on Windows, libvulkan.so.1 on POSIX), so linking needs no
+// Vulkan SDK and no vendor driver. The fill kernel arrives as embedded
+// SPIR-V (see src/VulkanKernelSPIRV.hpp) and is compiled by the driver when
+// the shader module is created.
+//
+// The chunk loop, output format and verification mirror cudaBackend::run():
+// chunks are allocated until the device memory is used up, every chunk is
+// warmed up, timed with timestamp queries (host clock as fallback), read
+// back and checked with a CRC and an artifact scan.
+// ---------------------------------------------------------------------------
+#define VK_NO_PROTOTYPES 1 /** only the PFN_ typedefs, no link time deps */
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE ModuleHandle;
+#else
+#include <dlfcn.h>
+typedef void *ModuleHandle;
+#endif
+
+#include "VulkanBackend.hpp"
+#include "Crc32.hpp"
+#include "VulkanKernelSPIRV.hpp"
+
+namespace {
+
+// ------------------------------------------------------- Vulkan loader API
+/** all loader entry points used by the backend */
+struct VkApi {
+	ModuleHandle module;
+	PFN_vkCreateInstance vkCreateInstance;
+	PFN_vkDestroyInstance vkDestroyInstance;
+	PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices;
+	PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties;
+	PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties;
+	PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties;
+	PFN_vkCreateDevice vkCreateDevice;
+	PFN_vkDestroyDevice vkDestroyDevice;
+	PFN_vkGetDeviceQueue vkGetDeviceQueue;
+	PFN_vkCreateShaderModule vkCreateShaderModule;
+	PFN_vkDestroyShaderModule vkDestroyShaderModule;
+	PFN_vkCreateDescriptorSetLayout vkCreateDescriptorSetLayout;
+	PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout;
+	PFN_vkCreatePipelineLayout vkCreatePipelineLayout;
+	PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout;
+	PFN_vkCreateDescriptorPool vkCreateDescriptorPool;
+	PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool;
+	PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets;
+	PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets;
+	PFN_vkCreateComputePipelines vkCreateComputePipelines;
+	PFN_vkDestroyPipeline vkDestroyPipeline;
+	PFN_vkCreateBuffer vkCreateBuffer;
+	PFN_vkDestroyBuffer vkDestroyBuffer;
+	PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements;
+	PFN_vkAllocateMemory vkAllocateMemory;
+	PFN_vkFreeMemory vkFreeMemory;
+	PFN_vkBindBufferMemory vkBindBufferMemory;
+	PFN_vkCreateCommandPool vkCreateCommandPool;
+	PFN_vkDestroyCommandPool vkDestroyCommandPool;
+	PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
+	PFN_vkCreateFence vkCreateFence;
+	PFN_vkDestroyFence vkDestroyFence;
+	PFN_vkResetFences vkResetFences;
+	PFN_vkQueueSubmit vkQueueSubmit;
+	PFN_vkWaitForFences vkWaitForFences;
+	PFN_vkResetCommandBuffer vkResetCommandBuffer;
+	PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+	PFN_vkEndCommandBuffer vkEndCommandBuffer;
+	PFN_vkCmdResetQueryPool vkCmdResetQueryPool;
+	PFN_vkCmdBindPipeline vkCmdBindPipeline;
+	PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets;
+	PFN_vkCmdPushConstants vkCmdPushConstants;
+	PFN_vkCmdDispatch vkCmdDispatch;
+	PFN_vkCmdCopyBuffer vkCmdCopyBuffer;
+	PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
+	PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp;
+	PFN_vkCreateQueryPool vkCreateQueryPool;
+	PFN_vkDestroyQueryPool vkDestroyQueryPool;
+	PFN_vkGetQueryPoolResults vkGetQueryPoolResults;
+	PFN_vkMapMemory vkMapMemory;
+	PFN_vkUnmapMemory vkUnmapMemory;
+
+	VkApi() :
+			module(NULL), vkCreateInstance(NULL), vkDestroyInstance(NULL),
+			vkEnumeratePhysicalDevices(NULL), vkGetPhysicalDeviceProperties(
+					NULL), vkGetPhysicalDeviceMemoryProperties(NULL),
+			vkGetPhysicalDeviceQueueFamilyProperties(NULL), vkCreateDevice(
+					NULL), vkDestroyDevice(NULL), vkGetDeviceQueue(NULL),
+			vkCreateShaderModule(NULL), vkDestroyShaderModule(NULL),
+			vkCreateDescriptorSetLayout(NULL), vkDestroyDescriptorSetLayout(
+					NULL), vkCreatePipelineLayout(NULL), vkDestroyPipelineLayout(
+					NULL), vkCreateDescriptorPool(NULL), vkDestroyDescriptorPool(
+					NULL), vkAllocateDescriptorSets(NULL),
+			vkUpdateDescriptorSets(NULL), vkCreateComputePipelines(NULL),
+			vkDestroyPipeline(NULL), vkCreateBuffer(NULL), vkDestroyBuffer(
+					NULL), vkGetBufferMemoryRequirements(NULL),
+			vkAllocateMemory(NULL), vkFreeMemory(NULL), vkBindBufferMemory(
+					NULL), vkCreateCommandPool(NULL), vkDestroyCommandPool(
+					NULL), vkAllocateCommandBuffers(NULL), vkCreateFence(NULL),
+			vkDestroyFence(NULL), vkResetFences(NULL), vkQueueSubmit(NULL),
+			vkWaitForFences(NULL), vkResetCommandBuffer(NULL),
+			vkBeginCommandBuffer(NULL), vkEndCommandBuffer(NULL),
+			vkCmdResetQueryPool(NULL),
+			vkCmdBindPipeline(NULL), vkCmdBindDescriptorSets(NULL),
+			vkCmdPushConstants(NULL), vkCmdDispatch(NULL), vkCmdCopyBuffer(
+					NULL), vkCmdPipelineBarrier(NULL), vkCmdWriteTimestamp(
+					NULL), vkCreateQueryPool(NULL), vkDestroyQueryPool(NULL),
+			vkGetQueryPoolResults(NULL), vkMapMemory(NULL), vkUnmapMemory(
+					NULL) {
+	}
+
+	void unload() {
+#ifdef _WIN32
+		if (module)
+			FreeLibrary(module);
+#else
+		if (module)
+			dlclose(module);
+#endif
+		module = NULL;
+	}
+
+	bool load() {
+		if (module)
+			return true;
+#ifdef _WIN32
+		module = LoadLibraryA("vulkan-1.dll");
+#else
+		module = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+		if (!module)
+			module = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
+		if (!module)
+			return false;
+		loadAll();
+		return true;
+	}
+
+private:
+	static void *getSym(ModuleHandle m, const char *name) {
+#ifdef _WIN32
+		return (void *) GetProcAddress(m, name);
+#else
+		return dlsym(m, name);
+#endif
+	}
+
+	/** fetch one entry point, bail out when it is missing */
+#define LOADVK(fname) \
+	fname = (PFN_##fname) getSym(module, #fname); \
+	if (!fname) { \
+		unload(); \
+		return; \
+	}
+
+	void loadAll() {
+		LOADVK(vkCreateInstance)
+		LOADVK(vkDestroyInstance)
+		LOADVK(vkEnumeratePhysicalDevices)
+		LOADVK(vkGetPhysicalDeviceProperties)
+		LOADVK(vkGetPhysicalDeviceMemoryProperties)
+		LOADVK(vkGetPhysicalDeviceQueueFamilyProperties)
+		LOADVK(vkCreateDevice)
+		LOADVK(vkDestroyDevice)
+		LOADVK(vkGetDeviceQueue)
+		LOADVK(vkCreateShaderModule)
+		LOADVK(vkDestroyShaderModule)
+		LOADVK(vkCreateDescriptorSetLayout)
+		LOADVK(vkDestroyDescriptorSetLayout)
+		LOADVK(vkCreatePipelineLayout)
+		LOADVK(vkDestroyPipelineLayout)
+		LOADVK(vkCreateDescriptorPool)
+		LOADVK(vkDestroyDescriptorPool)
+		LOADVK(vkAllocateDescriptorSets)
+		LOADVK(vkUpdateDescriptorSets)
+		LOADVK(vkCreateComputePipelines)
+		LOADVK(vkDestroyPipeline)
+		LOADVK(vkCreateBuffer)
+		LOADVK(vkDestroyBuffer)
+		LOADVK(vkGetBufferMemoryRequirements)
+		LOADVK(vkAllocateMemory)
+		LOADVK(vkFreeMemory)
+		LOADVK(vkBindBufferMemory)
+		LOADVK(vkCreateCommandPool)
+		LOADVK(vkDestroyCommandPool)
+		LOADVK(vkAllocateCommandBuffers)
+		LOADVK(vkCreateFence)
+		LOADVK(vkDestroyFence)
+		LOADVK(vkResetFences)
+		LOADVK(vkQueueSubmit)
+		LOADVK(vkWaitForFences)
+		LOADVK(vkResetCommandBuffer)
+		LOADVK(vkBeginCommandBuffer)
+		LOADVK(vkEndCommandBuffer)
+		LOADVK(vkCmdResetQueryPool)
+		LOADVK(vkCmdBindPipeline)
+		LOADVK(vkCmdBindDescriptorSets)
+		LOADVK(vkCmdPushConstants)
+		LOADVK(vkCmdDispatch)
+		LOADVK(vkCmdCopyBuffer)
+		LOADVK(vkCmdPipelineBarrier)
+		LOADVK(vkCmdWriteTimestamp)
+		LOADVK(vkCreateQueryPool)
+		LOADVK(vkDestroyQueryPool)
+		LOADVK(vkGetQueryPoolResults)
+		LOADVK(vkMapMemory)
+		LOADVK(vkUnmapMemory)
+	}
+#undef LOADVK
+};
+
+VkApi g_vk;
+
+/** value written by the fill kernel, 125 = every int32 word equals 125 */
+const unsigned int FILL_VALUE = 125;
+const unsigned BLOCK_SIZE = 256;
+
+std::string toHex(uint32_t value) {
+	std::ostringstream os;
+	os << "0x" << std::hex << std::setw(8) << std::setfill('0') << value;
+	return os.str();
+}
+
+/** human readable vendor name for the well known PCI vendor IDs */
+std::string vendorName(uint32_t vendorId) {
+	switch (vendorId) {
+	case 0x10DE:
+		return "NVIDIA Corporation";
+	case 0x1002:
+		return "AMD";
+	case 0x8086:
+		return "Intel";
+	case 0x15AD:
+		return "VMware";
+	case 0x1AF4:
+		return "Red Hat (virtio-gpu)";
+	case 0x13B5:
+		return "Arm";
+	case 0x5143:
+		return "Qualcomm";
+	case 0x106B:
+		return "Apple";
+	default: {
+		std::ostringstream os;
+		os << "vendor 0x" << std::hex << std::setw(4) << std::setfill('0')
+				<< vendorId;
+		return os.str();
+	}
+	}
+}
+
+/** sum of the device local memory heaps, the "VRAM" of a Vulkan device */
+unsigned long long deviceLocalBytes(
+		const VkPhysicalDeviceMemoryProperties &mem) {
+	unsigned long long bytes = 0;
+	for (uint32_t h = 0; h < mem.memoryHeapCount; h++)
+		if (mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+			bytes += (unsigned long long) mem.memoryHeaps[h].size;
+	if (bytes == 0) /** unusual: no device local heap, fall back to all */
+		for (uint32_t h = 0; h < mem.memoryHeapCount; h++)
+			bytes += (unsigned long long) mem.memoryHeaps[h].size;
+	return bytes;
+}
+
+/**
+ * All Vulkan objects created by run(), destroyed together on every exit
+ * path so the error handling stays linear.
+ */
+struct VulkanSession {
+	VkInstance instance = VK_NULL_HANDLE;
+	VkPhysicalDevice physical = VK_NULL_HANDLE;
+	VkDevice device = VK_NULL_HANDLE;
+	VkQueue queue = VK_NULL_HANDLE;
+	uint32_t queueFamily = 0;
+	VkCommandPool commandPool = VK_NULL_HANDLE;
+	VkCommandBuffer command = VK_NULL_HANDLE;
+	VkShaderModule shader = VK_NULL_HANDLE;
+	VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
+	VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkQueryPool queryPool = VK_NULL_HANDLE; /** NULL when no timestamp support */
+	std::vector<VkBuffer> buffers;
+	std::vector<VkDeviceMemory> bufferMemories;
+	VkBuffer staging = VK_NULL_HANDLE;
+	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+
+	void release() {
+		for (size_t i = 0; i < buffers.size(); i++) {
+			g_vk.vkDestroyBuffer(device, buffers[i], NULL);
+			g_vk.vkFreeMemory(device, bufferMemories[i], NULL);
+		}
+		if (staging != VK_NULL_HANDLE) {
+			g_vk.vkDestroyBuffer(device, staging, NULL);
+			g_vk.vkFreeMemory(device, stagingMemory, NULL);
+		}
+		if (queryPool != VK_NULL_HANDLE)
+			g_vk.vkDestroyQueryPool(device, queryPool, NULL);
+		if (fence != VK_NULL_HANDLE)
+			g_vk.vkDestroyFence(device, fence, NULL);
+		/** descriptor sets belong to the pool, only the pool is destroyed */
+		if (descriptorPool != VK_NULL_HANDLE)
+			g_vk.vkDestroyDescriptorPool(device, descriptorPool, NULL);
+		if (pipeline != VK_NULL_HANDLE)
+			g_vk.vkDestroyPipeline(device, pipeline, NULL);
+		if (pipelineLayout != VK_NULL_HANDLE)
+			g_vk.vkDestroyPipelineLayout(device, pipelineLayout, NULL);
+		if (descriptorSetLayout != VK_NULL_HANDLE)
+			g_vk.vkDestroyDescriptorSetLayout(device, descriptorSetLayout,
+					NULL);
+		if (shader != VK_NULL_HANDLE)
+			g_vk.vkDestroyShaderModule(device, shader, NULL);
+		/** command buffers belong to the pool, only the pool is destroyed */
+		if (commandPool != VK_NULL_HANDLE)
+			g_vk.vkDestroyCommandPool(device, commandPool, NULL);
+		if (device != VK_NULL_HANDLE)
+			g_vk.vkDestroyDevice(device, NULL);
+		if (instance != VK_NULL_HANDLE)
+			g_vk.vkDestroyInstance(instance, NULL);
+	}
+};
+
+}
+
+// ---------------------------------------------------------------------------
+namespace vulkanBackend {
+
+bool compiledIn() {
+	return true; // the loader is loaded dynamically, always available in code
+}
+
+bool available() {
+	if (!g_vk.load())
+		return false;
+	VkInstanceCreateInfo ic;
+	memset(&ic, 0, sizeof(ic));
+	ic.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	VkInstance instance = VK_NULL_HANDLE;
+	if (g_vk.vkCreateInstance(&ic, NULL, &instance) != VK_SUCCESS)
+		return false;
+	uint32_t count = 0;
+	g_vk.vkEnumeratePhysicalDevices(instance, &count, NULL);
+	g_vk.vkDestroyInstance(instance, NULL);
+	return count > 0;
+}
+
+std::vector<BackendDeviceInfo> enumerate() {
+	std::vector<BackendDeviceInfo> list;
+	if (!g_vk.load())
+		return list;
+	VkInstanceCreateInfo ic;
+	memset(&ic, 0, sizeof(ic));
+	ic.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	VkInstance instance = VK_NULL_HANDLE;
+	if (g_vk.vkCreateInstance(&ic, NULL, &instance) != VK_SUCCESS)
+		return list;
+	uint32_t count = 0;
+	g_vk.vkEnumeratePhysicalDevices(instance, &count, NULL);
+	if (count > 0) {
+		std::vector<VkPhysicalDevice> devices(count);
+		g_vk.vkEnumeratePhysicalDevices(instance, &count, devices.data());
+		for (uint32_t i = 0; i < count; i++) {
+			VkPhysicalDeviceProperties props;
+			memset(&props, 0, sizeof(props));
+			g_vk.vkGetPhysicalDeviceProperties(devices[i], &props);
+			VkPhysicalDeviceMemoryProperties mem;
+			memset(&mem, 0, sizeof(mem));
+			g_vk.vkGetPhysicalDeviceMemoryProperties(devices[i], &mem);
+			BackendDeviceInfo info;
+			info.name = props.deviceName;
+			info.vendor = vendorName(props.vendorID);
+			info.globalMem = deviceLocalBytes(mem);
+			info.isGpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+					|| props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+			info.kind = BACKEND_VULKAN;
+			list.push_back(info);
+		}
+	}
+	g_vk.vkDestroyInstance(instance, NULL);
+	return list;
+}
+
+int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
+		const ChunkObserver &observer) {
+	if (chunkMB <= 0 || repeats <= 0) {
+		out << "FAILED (invalid chunk size or repeats)" << std::endl;
+		return 1;
+	}
+	if (!g_vk.load()) {
+		out << "FAILED (Vulkan loader could not be loaded)" << std::endl;
+		return 1;
+	}
+
+	// ---------------------------------------------------------------- instance
+	VkApplicationInfo app;
+	memset(&app, 0, sizeof(app));
+	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	app.pApplicationName = "poclmembench";
+	app.applicationVersion = VK_MAKE_VERSION(2, 0, 0);
+	app.pEngineName = "poclmembench";
+	app.engineVersion = VK_MAKE_VERSION(2, 0, 0);
+	app.apiVersion = VK_API_VERSION_1_0;
+	VkInstanceCreateInfo ic;
+	memset(&ic, 0, sizeof(ic));
+	ic.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	ic.pApplicationInfo = &app;
+	VulkanSession s;
+	VkResult r = g_vk.vkCreateInstance(&ic, NULL, &s.instance);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateInstance, vk result " << r << ")" << std::endl;
+		return 1;
+	}
+
+	uint32_t count = 0;
+	g_vk.vkEnumeratePhysicalDevices(s.instance, &count, NULL);
+	if (deviceIdx < 0 || (uint32_t) deviceIdx >= count) {
+		out << "FAILED (Vulkan device " << deviceIdx << " not found)"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+	std::vector<VkPhysicalDevice> devices(count);
+	g_vk.vkEnumeratePhysicalDevices(s.instance, &count, devices.data());
+	s.physical = devices[deviceIdx];
+
+	VkPhysicalDeviceProperties props;
+	memset(&props, 0, sizeof(props));
+	g_vk.vkGetPhysicalDeviceProperties(s.physical, &props);
+	VkPhysicalDeviceMemoryProperties memProps;
+	memset(&memProps, 0, sizeof(memProps));
+	g_vk.vkGetPhysicalDeviceMemoryProperties(s.physical, &memProps);
+	const unsigned long long totalMem = deviceLocalBytes(memProps);
+
+	// --------------------------------------------- queue family + logical device
+	uint32_t familyCount = 0;
+	g_vk.vkGetPhysicalDeviceQueueFamilyProperties(s.physical, &familyCount,
+			NULL);
+	std::vector<VkQueueFamilyProperties> families(familyCount);
+	g_vk.vkGetPhysicalDeviceQueueFamilyProperties(s.physical, &familyCount,
+			families.data());
+	int family = -1;
+	uint32_t timestampValidBits = 0;
+	for (uint32_t i = 0; i < familyCount; i++) {
+		if (families[i].queueCount > 0
+				&& (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+				&& (families[i].queueFlags & VK_QUEUE_TRANSFER_BIT)) {
+			family = (int) i;
+			timestampValidBits = families[i].timestampValidBits;
+			break;
+		}
+	}
+	if (family < 0) {
+		out << "FAILED (no compute+transfer queue family on " << props.deviceName
+				<< ")" << std::endl;
+		s.release();
+		return 1;
+	}
+	s.queueFamily = (uint32_t) family;
+
+	float priority = 0;
+	VkDeviceQueueCreateInfo qc;
+	memset(&qc, 0, sizeof(qc));
+	qc.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	qc.queueFamilyIndex = s.queueFamily;
+	qc.queueCount = 1;
+	qc.pQueuePriorities = &priority;
+	VkDeviceCreateInfo dc;
+	memset(&dc, 0, sizeof(dc));
+	dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	dc.queueCreateInfoCount = 1;
+	dc.pQueueCreateInfos = &qc;
+	r = g_vk.vkCreateDevice(s.physical, &dc, NULL, &s.device);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateDevice, vk result " << r << ")" << std::endl;
+		s.release();
+		return 1;
+	}
+	g_vk.vkGetDeviceQueue(s.device, s.queueFamily, 0, &s.queue);
+
+	// ------------------------------------------------- kernel + pipeline objects
+	VkShaderModuleCreateInfo sm;
+	memset(&sm, 0, sizeof(sm));
+	sm.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	sm.codeSize = VK_FILL_KERNEL_SPIRV_SIZE;
+	sm.pCode = (const uint32_t *) VK_FILL_KERNEL_SPIRV;
+	r = g_vk.vkCreateShaderModule(s.device, &sm, NULL, &s.shader);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateShaderModule, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkDescriptorSetLayoutBinding binding;
+	memset(&binding, 0, sizeof(binding));
+	binding.binding = 0;
+	binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	binding.descriptorCount = 1;
+	binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	VkDescriptorSetLayoutCreateInfo dsl;
+	memset(&dsl, 0, sizeof(dsl));
+	dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	dsl.bindingCount = 1;
+	dsl.pBindings = &binding;
+	r = g_vk.vkCreateDescriptorSetLayout(s.device, &dsl, NULL,
+			&s.descriptorSetLayout);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateDescriptorSetLayout, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkPushConstantRange pcr;
+	memset(&pcr, 0, sizeof(pcr));
+	pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	pcr.offset = 0;
+	pcr.size = sizeof(unsigned int);
+	VkPipelineLayoutCreateInfo pl;
+	memset(&pl, 0, sizeof(pl));
+	pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pl.setLayoutCount = 1;
+	pl.pSetLayouts = &s.descriptorSetLayout;
+	pl.pushConstantRangeCount = 1;
+	pl.pPushConstantRanges = &pcr;
+	r = g_vk.vkCreatePipelineLayout(s.device, &pl, NULL, &s.pipelineLayout);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreatePipelineLayout, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkDescriptorPoolSize poolSize;
+	memset(&poolSize, 0, sizeof(poolSize));
+	poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	poolSize.descriptorCount = 1;
+	VkDescriptorPoolCreateInfo dpc;
+	memset(&dpc, 0, sizeof(dpc));
+	dpc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	dpc.maxSets = 1;
+	dpc.poolSizeCount = 1;
+	dpc.pPoolSizes = &poolSize;
+	r = g_vk.vkCreateDescriptorPool(s.device, &dpc, NULL, &s.descriptorPool);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateDescriptorPool, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkDescriptorSetAllocateInfo dsai;
+	memset(&dsai, 0, sizeof(dsai));
+	dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	dsai.descriptorPool = s.descriptorPool;
+	dsai.descriptorSetCount = 1;
+	dsai.pSetLayouts = &s.descriptorSetLayout;
+	r = g_vk.vkAllocateDescriptorSets(s.device, &dsai, &s.descriptorSet);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkAllocateDescriptorSets, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkPipelineShaderStageCreateInfo stage;
+	memset(&stage, 0, sizeof(stage));
+	stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	stage.module = s.shader;
+	stage.pName = "main";
+	VkComputePipelineCreateInfo cp;
+	memset(&cp, 0, sizeof(cp));
+	cp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	cp.stage = stage;
+	cp.layout = s.pipelineLayout;
+	r = g_vk.vkCreateComputePipelines(s.device, VK_NULL_HANDLE, 1, &cp, NULL,
+			&s.pipeline);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateComputePipelines, vk result " << r
+				<< ", the driver may not support SPIR-V compute shaders)"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	// ------------------------------------------------- command pool + fence
+	VkCommandPoolCreateInfo cpc;
+	memset(&cpc, 0, sizeof(cpc));
+	cpc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	cpc.queueFamilyIndex = s.queueFamily;
+	r = g_vk.vkCreateCommandPool(s.device, &cpc, NULL, &s.commandPool);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateCommandPool, vk result " << r << ")" << std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkCommandBufferAllocateInfo cabi;
+	memset(&cabi, 0, sizeof(cabi));
+	cabi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cabi.commandPool = s.commandPool;
+	cabi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cabi.commandBufferCount = 1;
+	r = g_vk.vkAllocateCommandBuffers(s.device, &cabi, &s.command);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkAllocateCommandBuffers, vk result " << r << ")"
+				<< std::endl;
+		s.release();
+		return 1;
+	}
+
+	VkFenceCreateInfo fc;
+	memset(&fc, 0, sizeof(fc));
+	fc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	r = g_vk.vkCreateFence(s.device, &fc, NULL, &s.fence);
+	if (r != VK_SUCCESS) {
+		out << "FAILED (vkCreateFence, vk result " << r << ")" << std::endl;
+		s.release();
+		return 1;
+	}
+
+	// timestamp queries when the queue family supports them
+	if (timestampValidBits > 0) {
+		VkQueryPoolCreateInfo qpc;
+		memset(&qpc, 0, sizeof(qpc));
+		qpc.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		qpc.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qpc.queryCount = 2;
+		if (g_vk.vkCreateQueryPool(s.device, &qpc, NULL, &s.queryPool)
+				!= VK_SUCCESS)
+			s.queryPool = VK_NULL_HANDLE; /** fall back to the host clock */
+	}
+
+	// ------------------------------------------------- allocate the chunks
+	const unsigned long long chunkBytes =
+			(unsigned long long) chunkMB * 1024ull * 1024ull;
+	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
+		VkBufferCreateInfo bc;
+		memset(&bc, 0, sizeof(bc));
+		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bc.size = chunkBytes;
+		bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+				| VK_BUFFER_USAGE_TRANSFER_DST_BIT
+				| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		if (g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer) != VK_SUCCESS) {
+			out << "Problem !!! allocation failed after " << s.buffers.size()
+					<< " chunk(s)" << std::endl;
+			break;
+		}
+		VkMemoryRequirements req;
+		memset(&req, 0, sizeof(req));
+		g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
+		/** prefer a device local (VRAM) memory type */
+		uint32_t typeIndex = (uint32_t) -1;
+		for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
+			if (!(req.memoryTypeBits & (1u << t)))
+				continue;
+			if (memProps.memoryTypes[t].propertyFlags
+					& VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+				typeIndex = t;
+		}
+		if (typeIndex == (uint32_t) -1) /** nothing device local, take any */
+			for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
+				if (req.memoryTypeBits & (1u << t))
+					typeIndex = t;
+		VkMemoryAllocateInfo mi;
+		memset(&mi, 0, sizeof(mi));
+		mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		mi.allocationSize = req.size;
+		mi.memoryTypeIndex = typeIndex;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		if (g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory) != VK_SUCCESS
+				|| g_vk.vkBindBufferMemory(s.device, buffer, memory, 0)
+						!= VK_SUCCESS) {
+			out << "Problem !!! allocation failed after " << s.buffers.size()
+					<< " chunk(s)" << std::endl;
+			if (memory != VK_NULL_HANDLE)
+				g_vk.vkFreeMemory(s.device, memory, NULL);
+			g_vk.vkDestroyBuffer(s.device, buffer, NULL);
+			break;
+		}
+		s.buffers.push_back(buffer);
+		s.bufferMemories.push_back(memory);
+	}
+	if (s.buffers.empty()) {
+		out << "FAILED (no buffers allocated)" << std::endl;
+		s.release();
+		return 1;
+	}
+	out << "allocated " << s.buffers.size() * chunkBytes << " bytes "
+			<< std::fixed << std::setprecision(2)
+			<< (double) (s.buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
+					1024.0) << " GB" << std::endl;
+
+	// ------------------------------------------------- host visible staging
+	{
+		VkBufferCreateInfo bc;
+		memset(&bc, 0, sizeof(bc));
+		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bc.size = chunkBytes;
+		bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT
+				| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		r = g_vk.vkCreateBuffer(s.device, &bc, NULL, &s.staging);
+		if (r == VK_SUCCESS) {
+			VkMemoryRequirements req;
+			memset(&req, 0, sizeof(req));
+			g_vk.vkGetBufferMemoryRequirements(s.device, s.staging, &req);
+			uint32_t typeIndex = (uint32_t) -1;
+			for (uint32_t pass = 0; pass < 2 && typeIndex == (uint32_t) -1;
+					pass++) {
+				VkMemoryPropertyFlags want = pass == 0
+						? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+								| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+						: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+				for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
+					if (!(req.memoryTypeBits & (1u << t)))
+						continue;
+					if ((memProps.memoryTypes[t].propertyFlags & want) == want)
+						typeIndex = t;
+				}
+			}
+			VkMemoryAllocateInfo mi;
+			memset(&mi, 0, sizeof(mi));
+			mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			mi.allocationSize = req.size;
+			mi.memoryTypeIndex = typeIndex;
+			if (g_vk.vkAllocateMemory(s.device, &mi, NULL, &s.stagingMemory)
+					!= VK_SUCCESS
+					|| g_vk.vkBindBufferMemory(s.device, s.staging,
+							s.stagingMemory, 0) != VK_SUCCESS) {
+				out << "FAILED (staging buffer allocation)" << std::endl;
+				s.release();
+				return 1;
+			}
+		} else {
+			out << "FAILED (staging buffer creation, vk result " << r << ")"
+					<< std::endl;
+			s.release();
+			return 1;
+		}
+	}
+
+	const unsigned long long mSIZE = chunkBytes;
+	const int mCOUNT = (int) (mSIZE / sizeof(unsigned int)); // number of int32 words
+	const int vectorCount = (int) (mSIZE / 16);     // number of uvec4 vectors
+
+	// host side reference content (every int32 word = 125, exactly what the
+	// kernel writes) and expected CRC
+	std::vector<unsigned int> reference((size_t) vectorCount, FILL_VALUE);
+	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
+
+	out << "Running Bench test on:" << props.deviceName << std::endl;
+
+	// dispatch width, capped by the device limit (the kernel is a grid stride
+	// loop, so a capped dispatch still fills the whole chunk)
+	uint32_t needed = (uint32_t) ((vectorCount + BLOCK_SIZE - 1) / BLOCK_SIZE);
+	uint32_t workGroups = needed < props.limits.maxComputeWorkGroupCount[0]
+			? needed : props.limits.maxComputeWorkGroupCount[0];
+	if (workGroups == 0)
+		workGroups = 1;
+
+	size_t currentBuffer = 0; /** chunk the record lambda copies from */
+
+	/** record one dispatch (+ optional timestamp queries + readback copy) */
+	auto record = [&](bool timed) -> VkResult {
+		VkResult rr = g_vk.vkResetCommandBuffer(s.command, 0);
+		if (rr != VK_SUCCESS)
+			return rr;
+		VkCommandBufferBeginInfo bi;
+		memset(&bi, 0, sizeof(bi));
+		bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		rr = g_vk.vkBeginCommandBuffer(s.command, &bi);
+		if (rr != VK_SUCCESS)
+			return rr;
+		if (timed && s.queryPool != VK_NULL_HANDLE) {
+			g_vk.vkCmdResetQueryPool(s.command, s.queryPool, 0, 2);
+			g_vk.vkCmdWriteTimestamp(s.command,
+					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool, 0);
+		}
+		g_vk.vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+				s.pipeline);
+		g_vk.vkCmdBindDescriptorSets(s.command,
+				VK_PIPELINE_BIND_POINT_COMPUTE, s.pipelineLayout, 0, 1,
+				&s.descriptorSet, 0, NULL);
+		g_vk.vkCmdPushConstants(s.command, s.pipelineLayout,
+				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
+				&vectorCount);
+		g_vk.vkCmdDispatch(s.command, workGroups, 1, 1);
+		if (timed && s.queryPool != VK_NULL_HANDLE)
+			g_vk.vkCmdWriteTimestamp(s.command,
+					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, 1);
+		/** the readback copy reads what the dispatch wrote: barrier */
+		VkBufferMemoryBarrier barrier;
+		memset(&barrier, 0, sizeof(barrier));
+		barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		barrier.srcQueueFamilyIndex = s.queueFamily;
+		barrier.dstQueueFamilyIndex = s.queueFamily;
+		barrier.buffer = s.buffers[currentBuffer];
+		barrier.offset = 0;
+		barrier.size = chunkBytes;
+		g_vk.vkCmdPipelineBarrier(s.command,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0,
+				NULL);
+		VkBufferCopy region;
+		memset(&region, 0, sizeof(region));
+		region.srcOffset = 0;
+		region.dstOffset = 0;
+		region.size = chunkBytes;
+		g_vk.vkCmdCopyBuffer(s.command, s.buffers[currentBuffer], s.staging,
+				1, &region);
+		return g_vk.vkEndCommandBuffer(s.command);
+	};
+
+	/** submit the recorded command buffer and wait for it */
+	auto submitAndWait = [&]() -> VkResult {
+		g_vk.vkResetFences(s.device, 1, &s.fence);
+		VkSubmitInfo si;
+		memset(&si, 0, sizeof(si));
+		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &s.command;
+		VkResult rr = g_vk.vkQueueSubmit(s.queue, 1, &si, s.fence);
+		if (rr != VK_SUCCESS)
+			return rr;
+		return g_vk.vkWaitForFences(s.device, 1, &s.fence, VK_TRUE,
+				~0ull); /** wait forever */
+	};
+
+	int nr = 0;
+	int memStart = 0;
+	size_t failedChunks = 0;
+	for (size_t b = 0; b < s.buffers.size(); b++) {
+		currentBuffer = b;
+
+		if (observer) {
+			ChunkResult started;
+			started.index = nr;
+			started.startMB = memStart;
+			started.endMB = memStart + chunkMB;
+			started.phase = CHUNK_STARTED;
+			observer(started);
+		}
+		memStart += chunkMB;
+
+		// point the descriptor set at this chunk
+		VkDescriptorBufferInfo dbi;
+		memset(&dbi, 0, sizeof(dbi));
+		dbi.buffer = s.buffers[b];
+		dbi.offset = 0;
+		dbi.range = chunkBytes;
+		VkWriteDescriptorSet w;
+		memset(&w, 0, sizeof(w));
+		w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w.dstSet = s.descriptorSet;
+		w.dstBinding = 0;
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		w.pBufferInfo = &dbi;
+		g_vk.vkUpdateDescriptorSets(s.device, 1, &w, 0, NULL);
+
+		// warmup
+		VkResult err = record(false);
+		if (err == VK_SUCCESS)
+			err = submitAndWait();
+
+		// timed runs
+		bool timingOk = (err == VK_SUCCESS);
+		double totalMs = 0;
+		for (int i = 0; i < repeats && timingOk; i++) {
+			err = record(true);
+			if (err != VK_SUCCESS) {
+				timingOk = false;
+				break;
+			}
+			auto t0 = std::chrono::steady_clock::now();
+			err = submitAndWait();
+			auto t1 = std::chrono::steady_clock::now();
+			if (err != VK_SUCCESS) {
+				timingOk = false;
+				break;
+			}
+			if (s.queryPool != VK_NULL_HANDLE) {
+				uint64_t ts[2] = { 0, 0 };
+				err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool, 0, 2,
+						sizeof(ts), ts, sizeof(ts[0]),
+						VK_QUERY_RESULT_64_BIT);
+				if (err != VK_SUCCESS) {
+					timingOk = false;
+					break;
+				}
+				totalMs += (double) (ts[1] - ts[0])
+						* (double) props.limits.timestampPeriod / 1e6;
+			} else {
+				totalMs += std::chrono::duration<double, std::milli> (t1 - t0)
+						.count();
+			}
+		}
+
+		// read the staged chunk back to the host
+		bool readOk = false;
+		uint32_t crc = 0;
+		size_t artifacts = 0;
+		size_t firstBadWord = 0;
+		if (timingOk) {
+			void *mapped = NULL;
+			err = g_vk.vkMapMemory(s.device, s.stagingMemory, 0, chunkBytes,
+					0, &mapped);
+			readOk = (err == VK_SUCCESS && mapped != NULL);
+			if (readOk) {
+				crc = crc32::compute(mapped, (size_t) mSIZE);
+				const unsigned int *words = (const unsigned int *) mapped;
+				for (int word = 0; word < mCOUNT; word++) {
+					if (words[word] != FILL_VALUE) {
+						if (artifacts == 0)
+							firstBadWord = word;
+						artifacts++;
+					}
+				}
+				g_vk.vkUnmapMemory(s.device, s.stagingMemory);
+			}
+		}
+
+		double avgMs = totalMs / repeats;
+		bool ok = timingOk && readOk && artifacts == 0
+				&& crc == expectedCrc;
+
+		out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
+				<< (memStart - chunkMB) << "-" << std::setw(4) << memStart
+				<< ")MB";
+		out << " Speed: ";
+		if (timingOk && avgMs > 0)
+			out << std::fixed << std::setprecision(2) << mSIZE / avgMs
+					/ pow(2, 20) << " GByte/s ";
+		else
+			out << "n/a ";
+		out << "crc:" << toHex(crc) << " ";
+		if (!timingOk)
+			out << "error:vk result " << err << " ";
+		else if (!readOk)
+			out << "error:vkMapMemory failed ";
+		if (artifacts > 0)
+			out << "artifacts:" << artifacts << "(first@" << firstBadWord
+				<< ") ";
+		if (readOk && crc != expectedCrc)
+			out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+		out << (ok ? "OK" : "FAILED") << std::endl;
+
+		if (!ok)
+			failedChunks++;
+
+		if (observer) {
+			ChunkResult done;
+			done.phase = CHUNK_DONE;
+			done.index = nr;
+			done.startMB = memStart - chunkMB;
+			done.endMB = memStart;
+			done.speedGbs = (timingOk && avgMs > 0)
+					? mSIZE / avgMs / pow(2, 20) : 0;
+			done.ok = ok;
+			done.crc = crc;
+			done.expectedCrc = expectedCrc;
+			done.artifacts = artifacts;
+			done.firstBadWord = firstBadWord;
+			if (!timingOk)
+				done.error = "vk result " + std::to_string(err);
+			else if (!readOk)
+				done.error = "vkMapMemory failed";
+			observer(done);
+		}
+		nr++;
+	}
+
+	s.release();
+
+	if (failedChunks == 0) {
+		out << "RESULT: OK (" << s.buffers.size() << " chunks verified, crc:"
+				<< toHex(expectedCrc) << ")" << std::endl;
+		return 0;
+	}
+	out << "RESULT: FAILED (" << failedChunks << "/" << s.buffers.size()
+			<< " chunks with crc/error/artifact problems)" << std::endl;
+	return 1;
+}
+
+}

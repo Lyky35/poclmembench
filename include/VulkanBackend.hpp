@@ -1,0 +1,43 @@
+#ifndef VULKANBACKEND_H_
+#define VULKANBACKEND_H_
+#include <vector>
+#include "BenchBackend.hpp"
+
+/**
+ * Vulkan memory benchmark backend.
+ *
+ * Talks to the Vulkan loader which is loaded dynamically at runtime
+ * (vulkan-1.dll on Windows, libvulkan.so.1 on POSIX), so the binary has no
+ * link time dependency on the Vulkan SDK or any vendor driver. The fill
+ * kernel is embedded as SPIR-V (see src/VulkanKernelSPIRV.hpp) and compiled
+ * by the driver when the shader module is created.
+ */
+namespace vulkanBackend {
+
+/** the backend is always compiled in (dynamic loading), so true */
+bool compiledIn();
+
+/** true when the Vulkan loader loads and at least one device is present */
+bool available();
+
+/** all Vulkan physical devices, empty when unavailable */
+std::vector<BackendDeviceInfo> enumerate();
+
+/**
+ * Run the fill benchmark on one Vulkan device, mirroring cudaBackend::run:
+ * chunks are allocated until the device memory is used up, every chunk is
+ * warmed up, timed with timestamp queries (host clock as fallback), read
+ * back and checked with a CRC and an artifact scan.
+ * @param device index into enumerate()
+ * @param chunkMB chunk size in MB
+ * @param repeats number of timed kernel dispatches per chunk
+ * @param out progress output, same format as the console tool
+ * @param observer optional per chunk callback for the GUI grid
+ * @return 0 when all chunks passed, 1 when FAILED was reported
+ */
+int run(int device, int chunkMB, int repeats, std::ostream &out,
+		const ChunkObserver &observer);
+
+}
+
+#endif /* VULKANBACKEND_H_ */

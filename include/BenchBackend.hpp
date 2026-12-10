@@ -9,12 +9,14 @@
 
 /**
  * Benchmark backends selectable in the WinGUI.
- * OpenCL works on every GPU, CUDA only on NVIDIA, ROCm only on AMD.
+ * OpenCL works on every GPU, CUDA only on NVIDIA, ROCm only on AMD,
+ * Vulkan on every Vulkan capable device.
  */
 enum BackendKind {
 	BACKEND_OPENCL = 0,
 	BACKEND_CUDA = 1,
-	BACKEND_ROCM = 2
+	BACKEND_ROCM = 2,
+	BACKEND_VULKAN = 3
 };
 
 /** one benchmark capable device as seen by a backend */

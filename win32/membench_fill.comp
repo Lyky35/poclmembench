@@ -1,0 +1,31 @@
+// ---------------------------------------------------------------------------
+// poclmembench WinGUI - Vulkan fill kernel for the memory benchmark.
+//
+// Compiled to SPIR-V which is embedded into src/VulkanKernelSPIRV.hpp and
+// loaded with vkCreateShaderModule at runtime, so the GUI needs no shader
+// compiler. Writes the same content as the OpenCL/CUDA kernels: every
+// 32 bit word of the buffer equals 125 (bytes 7D 00 00 00), i.e. (int4)125.
+//
+// Regenerate with:
+//   glslangValidator -V membench_fill.comp -o membench_fill.spv
+// then re-embed the bytes into src/VulkanKernelSPIRV.hpp (see the comment
+// there for the exact command).
+// ---------------------------------------------------------------------------
+#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer FillBuffer {
+	uvec4 data[];
+};
+
+layout(push_constant) uniform Push {
+	uint count; /** number of uvec4 vectors to fill */
+} push;
+
+void main() {
+	// grid stride loop, so the dispatch can stay within
+	// maxComputeWorkGroupCount even for very large chunks
+	uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+	for (uint i = gl_GlobalInvocationID.x; i < push.count; i += stride)
+		data[i] = uvec4(125u);
+}
