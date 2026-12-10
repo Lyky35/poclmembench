@@ -56,6 +56,14 @@ static const int WINDOW_H = 580;
 #define GRID_H    250
 #define LEGEND_H  22
 
+// console log window: top edge fixed below the grid, anchored to the bottom
+// edge above the status bar so it stretches with the client area
+#define LOG_TOP_Y   366
+#define LOG_MIN_H   60
+/** smallest client area the layout supports (grid + log + status bar) */
+#define CLIENT_MIN_W 764
+#define CLIENT_MIN_H 454
+
 // chunk block colors, defrag style
 #define COLOR_CHUNK_IDLE    RGB(130, 130, 130) /** disabled gray before the test */
 #define COLOR_CHUNK_RUNNING RGB(120, 190, 255) /** light blue while benchmarking */
@@ -143,10 +151,27 @@ static void setStatus(const char *text) {
 		SendMessageA(g_status, SB_SETTEXTA, 0, (LPARAM) text);
 }
 
+/** the log window is anchored to the bottom and stretches with the client */
+static void layoutLog(HWND hwnd) {
+	if (!g_logEdit || !g_logVisible)
+		return;
+	RECT rc;
+	GetClientRect(hwnd, &rc);
+	const int statusH = 24;
+	int h = rc.bottom - LOG_TOP_Y - statusH - 4;
+	if (h < LOG_MIN_H)
+		h = LOG_MIN_H;
+	int w = rc.right - 24;
+	if (w < 100)
+		w = 100;
+	MoveWindow(g_logEdit, 12, LOG_TOP_Y, w, h, TRUE);
+}
+
 static void setLogVisible(bool visible) {
 	g_logVisible = visible;
 	ShowWindow(g_logEdit, visible ? SW_SHOWNORMAL : SW_HIDE);
 	SetWindowTextA(g_logButton, visible ? "Log  \x96  hide" : "Log  \x96  show");
+	layoutLog(g_main);
 }
 
 static BackendKind selectedBackend() {
@@ -757,6 +782,7 @@ static void createControls(HWND hwnd) {
 	g_logEdit = makeControl("EDIT", "",
 			ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
 			12, 366, 740, 160, hwnd, ID_LOG_EDIT, g_logFont);
+	ShowWindow(g_logEdit, SW_HIDE); /** g_logVisible starts as false */
 
 	// --- status bar
 	g_status = makeControl(STATUSCLASSNAME, "",
@@ -793,6 +819,19 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			int h = 24;
 			MoveWindow(g_status, 0, rc.bottom - h, rc.right, h, TRUE);
 		}
+		// the console log stretches with the client area
+		layoutLog(hwnd);
+		return 0;
+	}
+
+	case WM_GETMINMAXINFO: {
+		/** keep the client area big enough for grid + log + status bar */
+		MINMAXINFO *mmi = (MINMAXINFO *) lParam;
+		RECT wr = { 0, 0, CLIENT_MIN_W, CLIENT_MIN_H };
+		AdjustWindowRectEx(&wr, GetWindowLongA(hwnd, GWL_STYLE), FALSE,
+				GetWindowLongA(hwnd, GWL_EXSTYLE));
+		mmi->ptMinTrackSize.x = wr.right - wr.left;
+		mmi->ptMinTrackSize.y = wr.bottom - wr.top;
 		return 0;
 	}
 
