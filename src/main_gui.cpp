@@ -21,6 +21,7 @@
 #include "BenchBackend.hpp"
 #include "CudaBackend.hpp"
 #include "RocmBackend.hpp"
+#include "VulkanBackend.hpp"
 
 // ---------------------------------------------------------------- constants
 static const char *APP_TITLE = "poclmembench 2.0 - WinGUI";
@@ -38,6 +39,7 @@ static const int WINDOW_H = 580;
 #define ID_LOG_BUTTON     108
 #define ID_LOG_EDIT       109
 #define ID_STATUS         110
+#define ID_RADIO_VULKAN   111
 
 // custom window messages
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
@@ -45,7 +47,7 @@ static const int WINDOW_H = 580;
 #define WM_APP_DONE      (WM_APP + 3) /** benchmark finished, wParam = result */
 #define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index */
 #define WM_APP_CHUNKDONE  (WM_APP + 5) /** chunk verified, wParam = index, LPARAM = new ChunkResult* */
-#define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm available */
+#define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm, bit2 = Vulkan available */
 
 // VRAM chunk grid geometry (client coordinates)
 #define GRID_X    12
@@ -72,6 +74,7 @@ static HWND g_deviceCombo = NULL;
 static HWND g_radioOpencl = NULL;
 static HWND g_radioCuda = NULL;
 static HWND g_radioRocm = NULL;
+static HWND g_radioVulkan = NULL;
 static HWND g_chunkCombo = NULL;
 static HWND g_runButton = NULL;
 static HWND g_logButton = NULL;
@@ -151,6 +154,8 @@ static BackendKind selectedBackend() {
 		return BACKEND_CUDA;
 	if (SendMessage(g_radioRocm, BM_GETCHECK, 0, 0) == BST_CHECKED)
 		return BACKEND_ROCM;
+	if (SendMessage(g_radioVulkan, BM_GETCHECK, 0, 0) == BST_CHECKED)
+		return BACKEND_VULKAN;
 	return BACKEND_OPENCL;
 }
 
@@ -158,6 +163,7 @@ static const char *backendName(BackendKind b) {
 	switch (b) {
 	case BACKEND_CUDA: return "CUDA";
 	case BACKEND_ROCM: return "ROCm";
+	case BACKEND_VULKAN: return "Vulkan";
 	default: return "OpenCL";
 	}
 }
@@ -482,6 +488,8 @@ static int mapDeviceIndex(BackendKind kind, const std::string &name) {
 		list = cudaBackend::enumerate();
 	else if (kind == BACKEND_ROCM)
 		list = rocmBackend::enumerate();
+	else if (kind == BACKEND_VULKAN)
+		list = vulkanBackend::enumerate();
 	for (size_t i = 0; i < list.size(); i++)
 		if (list[i].name == name)
 			return (int) i;
@@ -523,6 +531,13 @@ static DWORD WINAPI benchThread(LPVOID param) {
 				else
 					result = rocmBackend::run(idx, job->chunkMB, job->repeats,
 							os, observer);
+			} else if (job->backend == BACKEND_VULKAN) {
+				int idx = mapDeviceIndex(BACKEND_VULKAN, job->deviceName);
+				if (idx < 0)
+					os << "FAILED (no Vulkan device found)" << std::endl;
+				else
+					result = vulkanBackend::run(idx, job->chunkMB,
+							job->repeats, os, observer);
 			} else {
 				OclEngine engine(job->platform, job->device, os);
 				engine.setChunkObserver(observer);
@@ -557,6 +572,8 @@ static DWORD WINAPI enumThread(LPVOID param) {
 		flags |= 1;
 	if (rocmBackend::available())
 		flags |= 2;
+	if (vulkanBackend::available())
+		flags |= 4;
 	PostMessageA(g_main, WM_APP_BACKENDS, flags, 0);
 	return 0;
 }
@@ -704,15 +721,17 @@ static void createControls(HWND hwnd) {
 			ID_DEVICE_COMBO, uiFont);
 
 	// --- row 2: backend toggle group
-	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 42, 252, 42, hwnd,
+	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 42, 262, 42, hwnd,
 			0, uiFont);
 	g_radioOpencl = makeControl("BUTTON", "OpenCL",
-			BS_AUTORADIOBUTTON | WS_GROUP, 26, 60, 70, 18, hwnd, ID_RADIO_OPENCL,
+			BS_AUTORADIOBUTTON | WS_GROUP, 24, 60, 62, 18, hwnd, ID_RADIO_OPENCL,
 			uiFont);
-	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 100, 60,
-			60, 18, hwnd, ID_RADIO_CUDA, uiFont);
-	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 164, 60,
-			70, 18, hwnd, ID_RADIO_ROCM, uiFont);
+	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 88, 60,
+			52, 18, hwnd, ID_RADIO_CUDA, uiFont);
+	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 142, 60,
+			56, 18, hwnd, ID_RADIO_ROCM, uiFont);
+	g_radioVulkan = makeControl("BUTTON", "Vulkan", BS_AUTORADIOBUTTON, 200,
+			60, 62, 18, hwnd, ID_RADIO_VULKAN, uiFont);
 	SendMessageA(g_radioOpencl, BM_SETCHECK, BST_CHECKED, 0);
 
 	// --- row 2: chunk size + run + log toggle
@@ -830,6 +849,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		// enable only the backends that are actually present on this machine
 		EnableWindow(g_radioCuda, (wParam & 1) != 0);
 		EnableWindow(g_radioRocm, (wParam & 2) != 0);
+		EnableWindow(g_radioVulkan, (wParam & 4) != 0);
 		return 0;
 	}
 
