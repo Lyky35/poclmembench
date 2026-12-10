@@ -57,7 +57,7 @@ Chunk:   1 ( 128- 256)MB Speed: 90.35 GByte/s crc:0x05ec52d1 artifacts:2(first@1
 RESULT: FAILED (1/2 chunks with crc/error/artifact problems)
 ```
 
-## Windows GUI (2.0)
+## Windows GUI (2.1)
 
 On Windows the project also builds a native GUI frontend, `poclmembench-gui.exe`,
 a Win32 application without external UI dependencies:
