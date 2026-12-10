@@ -80,7 +80,7 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer) {
+		const ChunkObserver &observer, int maxChunks) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -103,8 +103,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	// allocate chunks until the device memory is used up
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
+	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
+	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
+		chunkLimit = (unsigned long long) maxChunks;
 	std::vector<void *> buffers;
-	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
+	for (unsigned long long i = 0; i < chunkLimit; i++) {
 		void *p = NULL;
 		if (hipMalloc(&p, (size_t) chunkBytes) == hipSuccess) {
 			buffers.push_back(p);
@@ -294,11 +297,12 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer) {
+		const ChunkObserver &observer, int maxChunks) {
 	(void) device;
 	(void) chunkMB;
 	(void) repeats;
 	(void) observer;
+	(void) maxChunks;
 	out << "FAILED (ROCm backend is not included in this build,"
 			" configure with -DPOCLENGBENCH_ENABLE_ROCM=ON and the HIP SDK)"
 			<< std::endl;

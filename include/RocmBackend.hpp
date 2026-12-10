@@ -27,10 +27,18 @@ std::vector<BackendDeviceInfo> enumerate();
 /**
  * Run the fill benchmark on one ROCm device, same semantics as
  * cudaBackend::run() / OclEngine::RunBench1().
+ * @param device index into enumerate()
+ * @param chunkMB chunk size in MB
+ * @param repeats number of timed kernel dispatches per chunk
+ * @param out progress output, same format as the console tool
+ * @param observer optional per chunk callback for the GUI grid
+ * @param maxChunks stop after this many chunks, 0 = use all device memory
+ *        (the automated test passes a small value so it stays quick even on
+ *        GPUs with a lot of VRAM)
  * @return 0 when all chunks passed, 1 when FAILED was reported
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer);
+		const ChunkObserver &observer, int maxChunks = 0);
 
 }
 
