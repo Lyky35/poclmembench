@@ -954,6 +954,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::mutex outMutex;
 	std::mutex readbackMutex; /** serialises the shared staging readback */
 	std::mutex slabMutex; /** serialises the slab suballocation */
+	bool slabLogged = false; /** chunk memory type logged once */
+	std::atomic<bool> timingWarned(false); /** timestamp disagreement */
 	const size_t chunkCount = (size_t) chunkLimit;
 	// one slot per chunk up front: every worker fills its own slots, so
 	// the vector never reallocates while the workers run
@@ -1038,6 +1040,29 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				 * slab is full (the allocation is serialised across the
 				 * parallel workers) */
 				std::lock_guard<std::mutex> slabLk(slabMutex);
+				/** log the memory type of the chunk buffers once: VRAM
+				 * speed needs a device local type - if a fill runs at
+				 * PCIe speed this line shows why */
+				if (!slabLogged) {
+					slabLogged = true;
+					const VkMemoryPropertyFlags fl =
+							memProps.memoryTypes[typeIndex].propertyFlags;
+					const uint32_t heap =
+							memProps.memoryTypes[typeIndex].heapIndex;
+					std::lock_guard<std::mutex> outLk(outMutex);
+					out << "chunk memory: type " << typeIndex << " ("
+							<< (fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+										? "device-local"
+										: "SYSTEM memory, NOT device local!")
+							<< (fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+										? ", host-visible" : "")
+							<< (fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+										? ", host-coherent" : "")
+							<< "), heap " << heap << " ("
+							<< memProps.memoryHeaps[heap].size
+									/ (1024.0 * 1024.0) << " MB)"
+							<< std::endl;
+				}
 				const size_t align = req.alignment ? req.alignment : 1;
 				const size_t off = (s.slabUsed + align - 1) / align * align;
 				const size_t slabWant = req.size > slabBytes
@@ -1118,9 +1143,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			// timed runs (fill only, no readback copy in the timed
 			// passes): the dispatches go into groups of vkBatch with one
 			// submit per group, so a chunk costs repeats/vkBatch host
-			// round trips instead of one per dispatch
+			// round trips instead of one per dispatch. The host clock
+			// brackets every submit as a cross check of the GPU
+			// timestamps: when the two disagree by more than 2x, the
+			// chunk line carries the host clock value as well (the
+			// timestamp period is driver reported and can be wrong)
 			bool timingOk = (err == VK_SUCCESS);
 			double totalMs = 0;
+			double hostMsTotal = 0;
+			bool timingDiverged = false;
 			for (int done = 0; done < repeats && timingOk;) {
 				const int count = repeats - done < vkBatch
 						? repeats - done : vkBatch;
@@ -1136,6 +1167,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					timingOk = false;
 					break;
 				}
+				const double hostMs = std::chrono::duration<double,
+						std::milli> (t1 - t0).count();
+				hostMsTotal += hostMs;
 				if (s.queryPool != VK_NULL_HANDLE) {
 					std::vector<uint64_t> ts((size_t) 2 * (size_t) count);
 					err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool,
@@ -1146,13 +1180,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 						timingOk = false;
 						break;
 					}
+					double gpuMs = 0;
 					for (int i = 0; i < count; i++)
-						totalMs += (double) (ts[2 * (size_t) i + 1]
+						gpuMs += (double) (ts[2 * (size_t) i + 1]
 								- ts[2 * (size_t) i])
 								* (double) props.limits.timestampPeriod / 1e6;
+					totalMs += gpuMs;
+					if (hostMs > 0 && gpuMs > 0
+							&& (gpuMs > 2.0 * hostMs || hostMs > 2.0 * gpuMs))
+						timingDiverged = true;
 				} else {
-					totalMs += std::chrono::duration<double, std::milli> (t1 - t0)
-							.count();
+					totalMs += hostMs; /** no timestamps: the host clock is
+										 * the measurement */
 				}
 				done += count;
 			}
@@ -1203,6 +1242,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			bool ok = timingOk && readOk && artifacts == 0
 					&& crc == expectedCrc;
 
+			if (timingDiverged && !timingWarned.exchange(true)) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "WARNING: the GPU timestamps disagree with the host"
+						" clock by more than 2x on this device (reported"
+						" timestamp period: " << props.limits.timestampPeriod
+						<< ") - the chunk lines carry the host clock value"
+						" as well" << std::endl;
+			}
+
 			{
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
@@ -1214,6 +1262,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 							<< mSIZE / avgMs / pow(2, 20) << " GByte/s ";
 				else
 					out << "n/a ";
+				if (timingOk && timingDiverged && hostMsTotal > 0)
+					out << "(host clock: " << std::fixed << std::setprecision(2)
+							<< (double) mSIZE * (double) repeats / hostMsTotal
+									/ pow(2, 20) << " GByte/s) ";
 				out << "crc:" << toHex(crc) << " ";
 				if (!timingOk)
 					out << "error:vk result " << err << " ";
