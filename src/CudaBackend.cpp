@@ -273,9 +273,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	const int mCOUNT = (int) (mSIZE / sizeof(int)); // number of int32 words
 	const int vectorCount = (int) (mSIZE / 16);     // number of int4 vectors
 
-	// host side reference content (every byte 0x7D = int 125) and expected CRC
-	std::vector<unsigned char> host((size_t) mSIZE, 0x7D);
-	uint32_t expectedCrc = crc32::compute(host.data(), (size_t) mSIZE);
+	// host side reference content (every int32 word = 125, exactly what the
+	// kernel's (int4)125 writes) and expected CRC
+	std::vector<unsigned int> reference((size_t) vectorCount, FILL_VALUE);
+	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
 
 	out << "Running Bench test on:" << deviceName << std::endl;
 
@@ -340,9 +341,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 		// read the whole chunk back to the host
 		bool readOk = false;
+		std::vector<unsigned char> readback;
 		if (timingOk) {
-			std::fill(host.begin(), host.end(), (unsigned char) 0);
-			err = g_cuda.cuMemcpyDtoH(host.data(), dptr, (size_t) mSIZE);
+			readback.assign((size_t) mSIZE, 0);
+			err = g_cuda.cuMemcpyDtoH(readback.data(), dptr, (size_t) mSIZE);
 			readOk = (err == 0);
 		}
 
@@ -351,10 +353,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		size_t artifacts = 0;
 		size_t firstBadWord = 0;
 		if (readOk) {
-			crc = crc32::compute(host.data(), (size_t) mSIZE);
-			const int *words = (const int *) host.data();
+			crc = crc32::compute(readback.data(), (size_t) mSIZE);
+			const unsigned int *words = (const unsigned int *) readback.data();
 			for (int w = 0; w < mCOUNT; w++) {
-				if (words[w] != FILL_VALUE) {
+				if (words[w] != (unsigned int) FILL_VALUE) {
 					if (artifacts == 0)
 						firstBadWord = w;
 					artifacts++;
