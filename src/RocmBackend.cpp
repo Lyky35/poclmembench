@@ -8,11 +8,14 @@
 // API, every entry point is resolved with GetProcAddress/dlsym.
 //
 // The canonical fill is every 32 bit word = 125, i.e. the bytes 7D 00 00
-// 00 in memory. A single hipMemset writes one byte value everywhere (that
-// would give the words 0x7D7D7D7D, not 125), so the fill is two device
-// side passes: zero the buffer, then a 2D memset (width 1, pitch 4)
-// writes 0x7D into the first byte of every word. The content matches the
-// OpenCL/CUDA/Vulkan kernels, so the host reference CRC is the same.
+// 00 in memory. hipMemsetD32 writes that word value in one device side
+// pass at full memory speed, so no kernel source is needed. (hipMemset
+// writes one byte value everywhere - that would give the words
+// 0x7D7D7D7D, not 125 - and a pitched width-1 2D memset is
+// pathologically slow on real hardware.) If the runtime does not export
+// hipMemsetD32, a host pattern buffer is copied over the chunk instead.
+// The content matches the OpenCL/CUDA/Vulkan kernels, so the host
+// reference CRC is the same.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <atomic>
@@ -57,9 +60,7 @@ typedef hipError_t (*PFN_hipSetDevice)(int);
 typedef hipError_t (*PFN_hipMalloc)(void **, size_t);
 typedef hipError_t (*PFN_hipFree)(void *);
 typedef hipError_t (*PFN_hipMemcpy)(void *, const void *, size_t, int);
-typedef hipError_t (*PFN_hipMemset)(void *, int, size_t);
-typedef hipError_t (*PFN_hipMemset2D)(void *, size_t, int, size_t,
-		size_t);
+typedef hipError_t (*PFN_hipMemsetD32)(void *, int, size_t);
 typedef hipError_t (*PFN_hipStreamCreate)(void **);
 typedef hipError_t (*PFN_hipStreamDestroy)(void *);
 typedef hipError_t (*PFN_hipEventCreate)(void **);
@@ -88,8 +89,7 @@ struct HipApi {
 	PFN_hipMalloc hipMalloc;
 	PFN_hipFree hipFree;
 	PFN_hipMemcpy hipMemcpy;
-	PFN_hipMemset hipMemset;
-	PFN_hipMemset2D hipMemset2D;
+	PFN_hipMemsetD32 hipMemsetD32;
 	PFN_hipStreamCreate hipStreamCreate;
 	PFN_hipStreamDestroy hipStreamDestroy;
 	PFN_hipEventCreate hipEventCreate;
@@ -108,7 +108,7 @@ struct HipApi {
 			hipInit(NULL), hipGetDeviceCount(NULL), hipDeviceGetName(NULL),
 			hipMemGetInfo(NULL),
 			hipSetDevice(NULL), hipMalloc(NULL), hipFree(NULL), hipMemcpy(NULL),
-			hipMemset(NULL), hipMemset2D(NULL), hipStreamCreate(NULL),
+			hipMemsetD32(NULL), hipStreamCreate(NULL),
 			hipStreamDestroy(NULL),
 			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
 			hipEventElapsedTime(NULL), hipEventDestroy(NULL),
@@ -150,8 +150,7 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 		hipMalloc = (PFN_hipMalloc) symbol("hipMalloc");
 		hipFree = (PFN_hipFree) symbol("hipFree");
 		hipMemcpy = (PFN_hipMemcpy) symbol("hipMemcpy");
-		hipMemset = (PFN_hipMemset) symbol("hipMemset");
-		hipMemset2D = (PFN_hipMemset2D) symbol("hipMemset2D");
+		hipMemsetD32 = (PFN_hipMemsetD32) symbol("hipMemsetD32");
 		hipStreamCreate = (PFN_hipStreamCreate) symbol("hipStreamCreate");
 		hipStreamDestroy = (PFN_hipStreamDestroy) symbol("hipStreamDestroy");
 		hipEventCreate = (PFN_hipEventCreate) symbol("hipEventCreate");
@@ -165,7 +164,7 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 #undef HIP_GET
 		if (!hipGetDeviceCount || !hipDeviceGetName || !hipMemGetInfo
 				|| !hipMalloc
-				|| !hipFree || !hipMemcpy || !hipMemset || !hipMemset2D)
+				|| !hipFree || !hipMemcpy)
 			return false;
 		return true;
 	}
@@ -173,10 +172,9 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 
 HipApi g_hip;
 
-/** canonical fill: every 32 bit word = 125 (bytes 7D 00 00 00); the
- * 2D memset pass writes FILL_BYTE into the first byte of every word */
+/** canonical fill: every 32 bit word = 125 (bytes 7D 00 00 00 in
+ * memory), written in one pass by hipMemsetD32 */
 const int FILL_VALUE = 125;
-const int FILL_BYTE = 0x7D;
 
 std::string toHex(uint32_t value) {
 	std::ostringstream os;
@@ -325,6 +323,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
 	std::mutex outMutex;
+	std::atomic<bool> fillWarned(false);
 
 	// host pattern for the H2D fallback fill, built once up front so the
 	// parallel workers never touch it concurrently
@@ -338,24 +337,36 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	}
 	/**
 	 * Fill one chunk with the canonical content (every word = 125).
-	 * Two device side passes: zero everything, then hipMemset2D with
-	 * width 1 and pitch 4 writes 0x7D into the first byte of every word,
-	 * giving the byte pattern 7D 00 00 00 = the little endian word 125.
-	 * If the runtime rejects that pattern, fall back to copying the host
-	 * pattern buffer over the chunk - correct content, but PCIe bound
-	 * instead of VRAM speed.
+	 * hipMemsetD32 writes the 32 bit word 125 into every word in one
+	 * device side pass at full memory speed - in memory that is the byte
+	 * pattern 7D 00 00 00, exactly what the kernels of the other backends
+	 * write. (hipMemset can only write one byte value everywhere, which
+	 * would give the words 0x7D7D7D7D, and a pitched width-1 2D memset
+	 * is pathologically slow on real hardware.) If the runtime does not
+	 * export hipMemsetD32, or the call fails, fall back to copying the
+	 * host pattern buffer over the chunk - correct content, but PCIe
+	 * bound instead of VRAM speed.
 	 */
 	auto fillChunk = [&](void *dptr) -> hipError_t {
-		hipError_t e = g_hip.hipMemset(dptr, 0x00, mSIZE);
-		if (e != 0)
-			return e;
-		e = g_hip.hipMemset2D(dptr, 4, FILL_BYTE, 1, mSIZE / 4);
-		if (e == 0)
-			return 0;
+		if (g_hip.hipMemsetD32 != NULL) {
+			hipError_t e = g_hip.hipMemsetD32(dptr, FILL_VALUE, mSIZE / 4);
+			if (e == 0)
+				return 0;
+			if (!fillWarned.exchange(true)) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "WARNING: hipMemsetD32 failed (" << (int) e
+						<< "), falling back to host pattern copies"
+						<< std::endl;
+			}
+		} else if (!fillWarned.exchange(true)) {
+			std::lock_guard<std::mutex> lk(outMutex);
+			out << "WARNING: hipMemsetD32 not available, filling with host"
+					" pattern copies (PCIe bound)" << std::endl;
+		}
 		for (size_t off = 0; off < mSIZE; off += pattern.size()) {
 			const size_t n = std::min(mSIZE - off, pattern.size());
-			e = g_hip.hipMemcpy((unsigned char *) dptr + off, pattern.data(),
-					n, HIP_MEMCPY_HTOH);
+			hipError_t e = g_hip.hipMemcpy((unsigned char *) dptr + off,
+					pattern.data(), n, HIP_MEMCPY_HTOH);
 			if (e != 0)
 				return e;
 		}
