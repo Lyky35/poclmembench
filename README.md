@@ -106,10 +106,21 @@ Windows system DLLs.
 	NVIDIA driver at runtime (no CUDA toolkit needed at build or run time);
 	requires an NVIDIA Turing or newer GPU and a driver from the CUDA 13.x
 	era or newer. Regenerate the PTX with `win32/membench_fill.cu` when the
-	kernel changes
-*	**ROCm** - implemented on the HIP runtime API, compiled in with
-	`-DPOCLENGBENCH_ENABLE_ROCM=ON` and a HIP SDK (the file must be compiled
-	with `hipcc`); without that option the GUI shows ROCm as unavailable
+	kernel changes. The kernel writes `make_int4(125,125,125,125)` - a bare
+	`(int4)125` cast does *not* broadcast on CUDA (it fills only the first
+	word of each vector), which would not match the host reference
+*	**ROCm** - implemented on the HIP runtime API. It is only compiled in when
+	configured with `-DPOCLENGBENCH_ENABLE_ROCM=ON` **and** `hipcc` from the
+	ROCm/HIP SDK is on the path: the backend contains `__global__` kernels, so
+	CMake compiles `RocmBackend.cpp` separately with `hipcc` and links the
+	HIP runtime (`amdhip64`). Without the option the GUI shows ROCm as
+	unavailable, and a missing `hipcc` is reported as a clear configure error.
+	The mingw cross build (`win32/build-gui.sh`) always produces the stub, so
+	a working ROCm backend needs a native build on a machine with the HIP SDK.
+	The fill kernel writes `make_int4(125,125,125,125)` (every 32 bit word =
+	125), the same content as the OpenCL/Vulkan kernels. `ctest -R
+	rocm_backend_test` runs the backend end to end and skips when no ROCm
+	device is present
 *	**Vulkan** - talks to the Vulkan loader (`vulkan-1.dll` on Windows,
 	`libvulkan.so.1` on POSIX), loaded dynamically at runtime, so no Vulkan
 	SDK or vendor driver is needed at build or link time. The fill kernel is
