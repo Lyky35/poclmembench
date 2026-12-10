@@ -143,9 +143,12 @@ static void stripAnsi(std::string &s) {
 static void appendLog(const std::string &line) {
 	if (!g_logEdit)
 		return;
+	// the edit control needs CRLF to start a new line for every chunk
+	std::string text = line;
+	text += "\r\n";
 	int len = GetWindowTextLengthA(g_logEdit);
 	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
-	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) line.c_str());
+	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
 	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
@@ -705,9 +708,11 @@ static void startBenchmark() {
 	setLogVisible(true);
 	setStatus("Running benchmark...");
 
-	// OpenCL device name, used to map the selection onto CUDA/ROCm devices
+	// OpenCL device name, used to map the selection onto CUDA/ROCm devices.
+	// p/d are CB_ERR (-1) when nothing is selected, so both need a lower
+	// bound check before indexing g_platforms with them.
 	std::string deviceName;
-	if (p < (int) g_platforms.size()
+	if (p >= 0 && d >= 0 && p < (int) g_platforms.size()
 			&& d < (int) g_platforms[p].devices.size())
 		deviceName = g_platforms[p].devices[d].name;
 

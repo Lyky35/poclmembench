@@ -785,8 +785,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	size_t currentBuffer = 0; /** chunk the record lambda copies from */
 
-	/** record one dispatch (+ optional timestamp queries + readback copy) */
-	auto record = [&](bool timed) -> VkResult {
+	/**
+	 * Record one dispatch (+ optional timestamp queries + readback copy).
+	 * The readback copy is only recorded when `copy` is set - once per
+	 * chunk after the timed runs, like the OpenCL engine - so the timed
+	 * passes measure the fill alone and the PCIe traffic stays at 1x.
+	 */
+	auto record = [&](bool timed, bool copy) -> VkResult {
 		VkResult rr = g_vk.vkResetCommandBuffer(s.command, 0);
 		if (rr != VK_SUCCESS)
 			return rr;
@@ -814,28 +819,30 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		if (timed && s.queryPool != VK_NULL_HANDLE)
 			g_vk.vkCmdWriteTimestamp(s.command,
 					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, 1);
-		/** the readback copy reads what the dispatch wrote: barrier */
-		VkBufferMemoryBarrier barrier;
-		memset(&barrier, 0, sizeof(barrier));
-		barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		barrier.srcQueueFamilyIndex = s.queueFamily;
-		barrier.dstQueueFamilyIndex = s.queueFamily;
-		barrier.buffer = s.buffers[currentBuffer];
-		barrier.offset = 0;
-		barrier.size = chunkBytes;
-		g_vk.vkCmdPipelineBarrier(s.command,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0,
-				NULL);
-		VkBufferCopy region;
-		memset(&region, 0, sizeof(region));
-		region.srcOffset = 0;
-		region.dstOffset = 0;
-		region.size = chunkBytes;
-		g_vk.vkCmdCopyBuffer(s.command, s.buffers[currentBuffer], s.staging,
-				1, &region);
+		if (copy) {
+			/** the readback copy reads what the dispatch wrote: barrier */
+			VkBufferMemoryBarrier barrier;
+			memset(&barrier, 0, sizeof(barrier));
+			barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			barrier.srcQueueFamilyIndex = s.queueFamily;
+			barrier.dstQueueFamilyIndex = s.queueFamily;
+			barrier.buffer = s.buffers[currentBuffer];
+			barrier.offset = 0;
+			barrier.size = chunkBytes;
+			g_vk.vkCmdPipelineBarrier(s.command,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier,
+					0, NULL);
+			VkBufferCopy region;
+			memset(&region, 0, sizeof(region));
+			region.srcOffset = 0;
+			region.dstOffset = 0;
+			region.size = chunkBytes;
+			g_vk.vkCmdCopyBuffer(s.command, s.buffers[currentBuffer],
+					s.staging, 1, &region);
+		}
 		return g_vk.vkEndCommandBuffer(s.command);
 	};
 
@@ -887,15 +894,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		g_vk.vkUpdateDescriptorSets(s.device, 1, &w, 0, NULL);
 
 		// warmup
-		VkResult err = record(false);
+		VkResult err = record(false, false);
 		if (err == VK_SUCCESS)
 			err = submitAndWait();
 
-		// timed runs
+		// timed runs (fill only, no readback copy in the timed passes)
 		bool timingOk = (err == VK_SUCCESS);
 		double totalMs = 0;
 		for (int i = 0; i < repeats && timingOk; i++) {
-			err = record(true);
+			err = record(true, false);
 			if (err != VK_SUCCESS) {
 				timingOk = false;
 				break;
@@ -924,12 +931,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			}
 		}
 
-		// read the staged chunk back to the host
+		// one readback copy per chunk (not per repeat), like the OpenCL
+		// engine, then read the staged chunk back to the host
 		bool readOk = false;
 		uint32_t crc = 0;
 		size_t artifacts = 0;
 		size_t firstBadWord = 0;
 		if (timingOk) {
+			err = record(false, true);
+			if (err == VK_SUCCESS)
+				err = submitAndWait();
+		}
+		if (timingOk && err == VK_SUCCESS) {
 			void *mapped = NULL;
 			err = g_vk.vkMapMemory(s.device, s.stagingMemory, 0, chunkBytes,
 					0, &mapped);
@@ -965,7 +978,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		if (!timingOk)
 			out << "error:vk result " << err << " ";
 		else if (!readOk)
-			out << "error:vkMapMemory failed ";
+			out << "error:readback failed ";
 		if (artifacts > 0)
 			out << "artifacts:" << artifacts << "(first@" << firstBadWord
 				<< ") ";
