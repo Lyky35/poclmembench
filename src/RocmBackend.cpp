@@ -281,27 +281,22 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
 		capacity = (unsigned long long) maxChunks;
 
-	// allocate the chunks until the device memory is used up, same formula
-	// as OclEngine::AllocBuffers()
-	std::vector<void *> buffers;
-	for (unsigned long long i = 0; i < capacity; i++) {
-		void *p = NULL;
-		if (g_hip.hipMalloc(&p, (size_t) chunkBytes) == 0) {
-			buffers.push_back(p);
-		} else {
-			out << "Problem !!! allocation failed after " << buffers.size()
-					<< " chunk(s)" << std::endl;
-			break;
-		}
-	}
-	if (buffers.empty()) {
-		out << "FAILED (no buffers allocated)" << std::endl;
-		return 1;
-	}
-	out << "allocated " << buffers.size() * chunkBytes << " bytes "
-			<< std::fixed << std::setprecision(2)
-			<< (double) (buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
-					1024.0) << " GB" << std::endl;
+	/**
+	 * Lazy chunk allocation: the buffers are allocated chunk by chunk
+	 * while the run progresses (one slot per possible chunk, filled on
+	 * demand). Preallocating up to the last byte of VRAM starves the
+	 * driver - on Windows the display and the GPU driver then evict and
+	 * page the benchmark buffers around and the fill speed collapses -
+	 * so the allocation stops while this much memory is still free.
+	 */
+	unsigned long long headroom = totalBytes / 16;
+	if (headroom < 128ull * 1024 * 1024)
+		headroom = 128ull * 1024 * 1024;
+	std::vector<void *> buffers((size_t) capacity, NULL);
+	std::atomic<size_t> nextChunk(0);
+	std::atomic<bool> exhausted(false);
+	std::atomic<size_t> allocatedChunks(0);
+	std::mutex allocMutex;
 
 	const size_t mSIZE = chunkBytes;
 	const int mCOUNT = (int) (mSIZE / sizeof(unsigned int));
@@ -311,6 +306,10 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	uint32_t expectedCrc = crc32::compute(reference.data(), mSIZE);
 
 	out << "Running Bench test on:" << name << std::endl;
+	out << "Lazy chunk allocation, reserving "
+			<< headroom / (1024.0 * 1024.0)
+			<< " MB VRAM headroom for the driver and the system"
+			<< std::endl;
 
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
 	// parallel > 1 spreads the chunks over one worker per CPU core
@@ -373,7 +372,49 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		return 0;
 	};
 
-	auto runRange = [&](size_t begin, size_t end) {
+	/**
+	 * Allocate the buffer of chunk b if the device still has room for it
+	 * plus the reserved headroom. The check and the allocation are one
+	 * unit under the mutex, so parallel workers never overcommit past the
+	 * headroom. Returns false when the run must stop (VRAM used up or the
+	 * allocation failed); the exhausted flag then stops every worker.
+	 */
+	auto allocChunk = [&](size_t b, void **outPtr) -> bool {
+		std::lock_guard<std::mutex> lk(allocMutex);
+		if (exhausted.load())
+			return false;
+		size_t freeNow = 0, totalNow = 0;
+		if (g_hip.hipMemGetInfo(&freeNow, &totalNow) != 0) {
+			exhausted = true;
+			std::lock_guard<std::mutex> outLk(outMutex);
+			out << "WARNING: hipMemGetInfo failed, stopping the run after "
+					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			return false;
+		}
+		if ((unsigned long long) freeNow < chunkBytes + headroom) {
+			exhausted = true;
+			std::lock_guard<std::mutex> outLk(outMutex);
+			out << "VRAM used up (" << freeNow / (1024.0 * 1024.0)
+					<< " MB free, " << headroom / (1024.0 * 1024.0)
+					<< " MB headroom reserved for the driver) after "
+					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			return false;
+		}
+		void *p = NULL;
+		if (g_hip.hipMalloc(&p, (size_t) chunkBytes) != 0) {
+			exhausted = true;
+			std::lock_guard<std::mutex> outLk(outMutex);
+			out << "Problem !!! allocation failed after "
+					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			return false;
+		}
+		buffers[b] = p;
+		allocatedChunks++;
+		*outPtr = p;
+		return true;
+	};
+
+	auto runWorker = [&]() {
 		// the runtime keeps the current device per thread: every worker
 		// selects its device itself
 		if (g_hip.hipSetDevice)
@@ -385,10 +426,20 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		void *evStart = NULL, *evEnd = NULL;
 		bool haveEvents = g_hip.hipEventCreate && g_hip.hipEventCreate(&evStart)
 				== 0 && g_hip.hipEventCreate(&evEnd) == 0;
-		for (size_t b = begin; b < end && !stopped.load(); b++) {
+		// reused across the chunks of this worker: the read back content
+		// of one chunk is checked before the next one arrives
+		std::vector<unsigned char> readback;
+		while (!stopped.load() && !exhausted.load()) {
+			// the chunks are pulled from a shared counter and allocated
+			// lazily, so the VRAM grows chunk by chunk with the progress
+			const size_t b = nextChunk.fetch_add(1);
+			if (b >= (size_t) capacity)
+				break;
+			void *dptr = NULL;
+			if (!allocChunk(b, &dptr))
+				break; /** exhausted: every worker stops at its next check */
 			const int nr = (int) b;
 			const int memStart = (int) (b * chunkMB);
-			void *dptr = buffers[b];
 
 			if (observer) {
 				ChunkResult started;
@@ -438,11 +489,12 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				}
 			}
 
-			// read the whole chunk back to the host
+			// read the whole chunk back to the host (the worker reuses its
+			// buffer: no per chunk allocation and zeroing)
 			bool readOk = false;
-			std::vector<unsigned char> readback;
 			if (timingOk) {
-				readback.assign(mSIZE, 0);
+				if (readback.size() < mSIZE)
+					readback.resize(mSIZE);
 				err = g_hip.hipMemcpy(readback.data(), dptr, mSIZE,
 						HIP_MEMCPY_DTOH);
 				readOk = (err == 0);
@@ -454,13 +506,19 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			size_t firstBadWord = 0;
 			if (readOk) {
 				crc = crc32::compute(readback.data(), mSIZE);
-				const unsigned int *words =
-						(const unsigned int *) readback.data();
-				for (int w = 0; w < mCOUNT; w++) {
-					if (words[w] != (unsigned int) FILL_VALUE) {
-						if (artifacts == 0)
-							firstBadWord = w;
-						artifacts++;
+				if (crc != expectedCrc) {
+					/** the content is wrong: scan for the bad words so the
+					 * log can report how many and where. On a matching CRC
+					 * the scan would only cost a full extra pass over the
+					 * chunk for a 2^-32 event. */
+					const unsigned int *words =
+							(const unsigned int *) readback.data();
+					for (int w = 0; w < mCOUNT; w++) {
+						if (words[w] != (unsigned int) FILL_VALUE) {
+							if (artifacts == 0)
+								firstBadWord = w;
+							artifacts++;
+						}
 					}
 				}
 			}
@@ -525,20 +583,28 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	};
 
 	if (workers <= 1) {
-		runRange(0, buffers.size());
+		runWorker();
 	} else {
 		std::vector<std::thread> threads;
-		for (int t = 0; t < workers; t++) {
-			size_t begin = buffers.size() * (size_t) t / (size_t) workers;
-			size_t end = buffers.size() * (size_t) (t + 1) / (size_t) workers;
-			threads.push_back(std::thread(runRange, begin, end));
-		}
+		for (int t = 0; t < workers; t++)
+			threads.push_back(std::thread(runWorker));
 		for (size_t t = 0; t < threads.size(); t++)
 			threads[t].join();
 	}
 
+	out << "allocated " << allocatedChunks.load() * chunkBytes << " bytes "
+			<< std::fixed << std::setprecision(2)
+			<< (double) (allocatedChunks.load() * chunkBytes)
+					/ (1024.0 * 1024.0 * 1024.0) << " GB" << std::endl;
+
+	if (allocatedChunks.load() == 0) {
+		out << "FAILED (no buffers allocated)" << std::endl;
+		return 1;
+	}
+
 	for (size_t i = 0; i < buffers.size(); i++)
-		g_hip.hipFree(buffers[i]);
+		if (buffers[i] != NULL)
+			g_hip.hipFree(buffers[i]);
 
 	if (stopped.load()) {
 		out << "STOPPED (user requested stop) after " << chunksDone.load()
@@ -547,7 +613,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	}
 	if (failedChunks.load() > 0) {
 		out << "RESULT: FAILED (" << failedChunks.load() << "/"
-				<< buffers.size()
+				<< chunksDone.load()
 				<< " chunks with crc/error/artifact problems)" << std::endl;
 		return 1;
 	}
