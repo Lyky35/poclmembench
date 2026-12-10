@@ -10,6 +10,9 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <atomic>
+#include <ctime>
+#include <fstream>
+#include <mutex>
 #include <ctype.h>
 #include <cstring>
 #include <exception>
@@ -21,6 +24,7 @@
 
 #include "OclEngine.hpp"
 #include "BenchBackend.hpp"
+#include "Version.h"
 #include "CudaBackend.hpp"
 #include "RocmBackend.hpp"
 #include "VulkanBackend.hpp"
@@ -150,7 +154,21 @@ static void stripAnsi(std::string &s) {
 }
 
 /** append one line to the log window (takes ownership of nothing) */
-static void appendLog(const std::string &line) {
+/** mirror of the console log, written to a file in the folder the
+ * program was started from; shared by the UI thread and the bench
+ * thread, hence the mutex */
+static std::ofstream g_logFile;
+static std::mutex g_logFileMutex;
+
+static void logFileLine(const std::string &line) {
+	std::lock_guard<std::mutex> lk(g_logFileMutex);
+	if (g_logFile.is_open())
+		g_logFile << line << "\n";
+}
+
+/** puts one line into the log window only; the file mirror happens in
+ * appendLog()/LogStreamBuf, never twice for the same line */
+static void appendLogGui(const std::string &line) {
 	if (!g_logEdit)
 		return;
 	// the edit control needs CRLF to start a new line for every chunk
@@ -160,6 +178,11 @@ static void appendLog(const std::string &line) {
 	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
 	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+}
+
+static void appendLog(const std::string &line) {
+	appendLogGui(line);
+	logFileLine(line);
 }
 
 static void setStatus(const char *text) {
@@ -513,15 +536,17 @@ protected:
 
 private:
 	void flushLine() {
-		if (pending.empty() || !hwnd) {
-			pending.clear();
+		if (pending.empty())
 			return;
-		}
-		if (!pending.empty() && pending[pending.size() - 1] == '\r')
+		if (pending[pending.size() - 1] == '\r')
 			pending.erase(pending.size() - 1);
-		std::string *copy = new std::string(pending);
-		PostMessageA(hwnd, WM_APP_LOG, 0, (LPARAM) copy);
+		std::string line(pending);
 		pending.clear();
+		logFileLine(line);
+		if (hwnd) {
+			std::string *copy = new std::string(line);
+			PostMessageA(hwnd, WM_APP_LOG, 0, (LPARAM) copy);
+		}
 	}
 
 	HWND hwnd = NULL;
@@ -632,6 +657,10 @@ static DWORD WINAPI benchThread(LPVOID param) {
 			os << "ERROR: unknown exception" << std::endl;
 			PostMessageA(hwnd, WM_APP_DONE, 1, 0);
 		}
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_logFileMutex);
+		g_logFile.close();
 	}
 	return 0;
 }
@@ -753,6 +782,46 @@ static void startBenchmark() {
 
 	// reset the chunk map to "waiting" for the new run
 	rebuildGrid();
+
+	// console log mirror: one file per run in the folder the program
+	// was started from, with device name and date in the header
+	{
+		std::lock_guard<std::mutex> lk(g_logFileMutex);
+		if (g_logFile.is_open())
+			g_logFile.close();
+		time_t now = time(NULL);
+		struct tm tmv;
+		localtime_s(&tmv, &now);
+		char stamp[32];
+		snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d%02d%02d",
+				tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+				tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+		std::string path = std::string("poclmembench_") + stamp
+				+ ".log";
+		g_logFile.open(path.c_str());
+	}
+	if (g_logFile.is_open()) {
+		logFileLine("poclmembench " + std::to_string(poclmembench_VERSION_MAJOR)
+				+ "." + std::to_string(poclmembench_VERSION_MINOR)
+				+ " log");
+		time_t now = time(NULL);
+		struct tm tmv;
+		localtime_s(&tmv, &now);
+		char when[32];
+		snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d",
+				tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+				tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+		logFileLine(std::string("date:     ") + when);
+		logFileLine("device:   " + (deviceName.empty()
+				? std::string("(backend default)") : deviceName));
+		logFileLine(std::string("backend:  ") + backendName(backend));
+		logFileLine("chunk:    " + std::to_string(chunkMB) + " MB");
+		logFileLine("repeats:  " + std::to_string(BENCH_REPEATS));
+		logFileLine("mode:     " + (lazy ? "lazy chunking"
+				: "parallel chunks (" + std::to_string(parallel)
+					+ " workers)"));
+		logFileLine("================================================================");
+	}
 
 	BenchJob *job = new BenchJob;
 	job->hwnd = g_main;
@@ -1006,7 +1075,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 	case WM_APP_LOG: {
 		std::unique_ptr<std::string> line((std::string *) lParam);
 		stripAnsi(*line);
-		appendLog(*line);
+		appendLogGui(*line);
 		return 0;
 	}
 

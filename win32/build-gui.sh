@@ -39,7 +39,7 @@ OBJECTS=()
 for src in "${SOURCES[@]}"; do
 	obj="$BUILD/$(basename "$src" .cpp).gui.o"
 	echo "compiling $src"
-	"$CXX" -std=c++11 -O2 -c "$src" -Iinclude -I"$CL_INCDIR" -o "$obj"
+	"$CXX" -std=c++11 -O2 -c "$src" -Iinclude -I"$BUILD" -I"$CL_INCDIR" -o "$obj"
 	OBJECTS+=("$obj")
 done
 
