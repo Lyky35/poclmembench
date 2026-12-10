@@ -64,7 +64,7 @@ class OclEngine {
 	bool checksFailed;
 	size_t allocErrors;
 	std::ostream &out;
-	std::function<void(const ChunkResult &)> chunkObserver;
+	std::function<bool(const ChunkResult &)> chunkObserver;
 
 public:
 	/**
@@ -119,7 +119,7 @@ public:
 	 * Register a callback that is invoked after every verified chunk.
 	 * Used by GUI frontends to update progress visualisations.
 	 */
-	void setChunkObserver(std::function<void(const ChunkResult &)> observer) {
+	void setChunkObserver(std::function<bool(const ChunkResult &)> observer) {
 		chunkObserver = observer;
 	}
 
@@ -131,7 +131,8 @@ public:
 	 * @param function kernel to run
 	 * @param size chunk size in MB
 	 * @param repeats number of timed kernel runs per chunk
-	 * @return 0 when all chunks passed, 1 when FAILED was reported
+	 * @return 0 when all chunks passed, 1 when FAILED was reported,
+	 *         2 when the chunk observer requested a stop
 	 */
 	int RunBench1(const std::string &function, const int size, const int repeats);
 

@@ -28,7 +28,13 @@ struct BackendDeviceInfo {
 	BackendKind kind;
 };
 
-/** callback for per chunk progress/result reporting, see ChunkResult */
-typedef std::function<void(const ChunkResult &)> ChunkObserver;
+/**
+ * Callback for per chunk progress/result reporting, see ChunkResult.
+ * Return false from the callback to request a stop: the backend finishes
+ * the current chunk, stops before benchmarking the next one and reports
+ * "STOPPED". The GUI uses this for its Stop button; callbacks that do not
+ * care simply return true.
+ */
+typedef std::function<bool(const ChunkResult &)> ChunkObserver;
 
 #endif /* BENCHBACKEND_H_ */

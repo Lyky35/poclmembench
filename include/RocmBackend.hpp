@@ -35,7 +35,8 @@ std::vector<BackendDeviceInfo> enumerate();
  * @param maxChunks stop after this many chunks, 0 = use all device memory
  *        (the automated test passes a small value so it stays quick even on
  *        GPUs with a lot of VRAM)
- * @return 0 when all chunks passed, 1 when FAILED was reported
+ * @return 0 when all chunks passed, 1 when FAILED was reported,
+ *         2 when the chunk observer requested a stop
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int maxChunks = 0);

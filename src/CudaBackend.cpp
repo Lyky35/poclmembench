@@ -290,6 +290,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	int nr = 0;
 	int memStart = 0;
 	size_t failedChunks = 0;
+	bool stopped = false;
 	for (size_t b = 0; b < buffers.size(); b++) {
 		CUdeviceptr dptr = buffers[b];
 
@@ -299,7 +300,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			started.startMB = memStart;
 			started.endMB = memStart + chunkMB;
 			started.phase = CHUNK_STARTED;
-			observer(started);
+			if (!observer(started)) { /** Stop button was pressed */
+				stopped = true;
+				break;
+			}
 		}
 		memStart += chunkMB;
 
@@ -422,6 +426,12 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		g_cuda.cuEventDestroy(evEnd);
 	g_cuda.cuModuleUnload(module);
 	g_cuda.cuCtxDestroy(ctx);
+
+	if (stopped) {
+		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
+				<< std::endl;
+		return 2;
+	}
 
 	if (failedChunks == 0) {
 		out << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"

@@ -214,6 +214,7 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 	int nr = 0;
 	int memStart = 0;
 	size_t failedChunks = 0;
+	bool stopped = false;
 	for (auto &buffer : buffers) { // buffers loop
 		ChunkCheck chk;
 		chk.expectedCrc = expectedCrc;
@@ -228,7 +229,10 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 			started.startMB = memStart - size;
 			started.endMB = memStart;
 			started.phase = CHUNK_STARTED;
-			chunkObserver(started);
+			if (!chunkObserver(started)) { /** Stop button was pressed */
+				stopped = true;
+				break;
+			}
 		}
 
 		chk.err = kernel.setArg(0, buffer);
@@ -322,6 +326,12 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 			chunkObserver(result);
 		}
 		nr++;
+	}
+
+	if (stopped) {
+		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
+				<< std::endl;
+		return 2;
 	}
 
 	err = queue.finish();

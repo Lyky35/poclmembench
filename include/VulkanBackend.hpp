@@ -25,9 +25,11 @@ std::vector<BackendDeviceInfo> enumerate();
 
 /**
  * Run the fill benchmark on one Vulkan device, mirroring cudaBackend::run:
- * chunks are allocated until the device memory is used up, every chunk is
- * warmed up, timed with timestamp queries (host clock as fallback), read
- * back and checked with a CRC and an artifact scan.
+ * every chunk buffer is allocated right before the chunk is benchmarked,
+ * so the device memory grows chunk by chunk instead of being committed all
+ * at once up front; every chunk is warmed up, timed with timestamp queries
+ * (host clock as fallback), read back and checked with a CRC and an
+ * artifact scan.
  * @param device index into enumerate()
  * @param chunkMB chunk size in MB
  * @param repeats number of timed kernel dispatches per chunk
@@ -36,7 +38,8 @@ std::vector<BackendDeviceInfo> enumerate();
  * @param maxChunks stop after this many chunks, 0 = use all device memory
  *        (the automated test passes a small value, software devices report
  *        the whole system RAM as device local memory)
- * @return 0 when all chunks passed, 1 when FAILED was reported
+ * @return 0 when all chunks passed, 1 when FAILED was reported,
+ *         2 when the chunk observer requested a stop
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int maxChunks = 0);

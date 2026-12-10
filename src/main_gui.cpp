@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <atomic>
 #include <ctype.h>
 #include <cstring>
 #include <exception>
@@ -92,6 +93,9 @@ static HFONT g_logFont = NULL;
 
 static std::vector<PlatformEntry> g_platforms; /** cached enumeration result */
 static bool g_running = false;
+/** set by the Stop button; the bench thread sees it through the chunk
+ * observer, which then returns false to stop the backend */
+static std::atomic<bool> g_stopRequested(false);
 static bool g_logVisible = false;
 
 /** display state of one VRAM chunk block */
@@ -571,6 +575,8 @@ static DWORD WINAPI benchThread(LPVOID param) {
 			PostMessageA(hwnd, WM_APP_CHUNKDONE, r.index,
 					(LPARAM) new ChunkResult(r));
 		}
+		// returning false tells the backend to stop before the next chunk
+		return !g_stopRequested.load();
 	};
 
 	{
@@ -704,7 +710,9 @@ static void startBenchmark() {
 		chunkMB = CHUNK_SIZE_DEFAULT;
 
 	g_running = true;
-	EnableWindow(g_runButton, FALSE);
+	g_stopRequested = false;
+	// the run button doubles as the Stop button while the test runs
+	SetWindowTextA(g_runButton, "Stop");
 	setLogVisible(true);
 	setStatus("Running benchmark...");
 
@@ -880,7 +888,17 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		int id = LOWORD(wParam);
 		int code = HIWORD(wParam);
 		if (id == ID_RUN_BUTTON && code == BN_CLICKED) {
-			startBenchmark();
+			if (g_running) {
+				// the button shows "Stop" while a test runs: request the
+				// stop, the backend halts after the current chunk
+				if (!g_stopRequested.load()) {
+					g_stopRequested = true;
+					appendLog("Stop requested, finishing the current chunk...");
+					setStatus("Stopping after the current chunk...");
+				}
+			} else {
+				startBenchmark();
+			}
 			return 0;
 		}
 		if (id == ID_LOG_BUTTON && code == BN_CLICKED) {
@@ -928,8 +946,10 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
 	case WM_APP_DONE: {
 		g_running = false;
+		SetWindowTextA(g_runButton, "Run test");
 		EnableWindow(g_runButton, TRUE);
-		setStatus(wParam == 0 ? "RESULT: OK" : "RESULT: FAILED");
+		setStatus(wParam == 0 ? "RESULT: OK"
+				: wParam == 2 ? "RESULT: stopped" : "RESULT: FAILED");
 		return 0;
 	}
 

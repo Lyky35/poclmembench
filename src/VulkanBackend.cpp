@@ -8,9 +8,11 @@
 // the shader module is created.
 //
 // The chunk loop, output format and verification mirror cudaBackend::run():
-// chunks are allocated until the device memory is used up, every chunk is
-// warmed up, timed with timestamp queries (host clock as fallback), read
-// back and checked with a CRC and an artifact scan.
+// every chunk buffer is allocated right before the chunk is benchmarked, so
+// the device memory grows chunk by chunk instead of being committed all at
+// once up front; every chunk is warmed up, timed with timestamp queries
+// (host clock as fallback), read back and checked with a CRC and an
+// artifact scan.
 // ---------------------------------------------------------------------------
 #define VK_NO_PROTOTYPES 1 /** only the PFN_ typedefs, no link time deps */
 #include <vulkan/vulkan.h>
@@ -649,71 +651,16 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			s.queryPool = VK_NULL_HANDLE; /** fall back to the host clock */
 	}
 
-	// ------------------------------------------------- allocate the chunks
+	// ------------------------------------------------- chunk geometry
+	// The chunk buffers are allocated lazily, right before each chunk is
+	// benchmarked (see the chunk loop below), so the device memory grows
+	// chunk by chunk with the progress instead of being committed all at
+	// once up front.
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
 	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
 	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
 		chunkLimit = (unsigned long long) maxChunks;
-	for (unsigned long long i = 0; i < chunkLimit; i++) {
-		VkBufferCreateInfo bc;
-		memset(&bc, 0, sizeof(bc));
-		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bc.size = chunkBytes;
-		bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-				| VK_BUFFER_USAGE_TRANSFER_DST_BIT
-				| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		VkBuffer buffer = VK_NULL_HANDLE;
-		if (g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer) != VK_SUCCESS) {
-			out << "Problem !!! allocation failed after " << s.buffers.size()
-					<< " chunk(s)" << std::endl;
-			break;
-		}
-		VkMemoryRequirements req;
-		memset(&req, 0, sizeof(req));
-		g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
-		/** prefer a device local (VRAM) memory type */
-		uint32_t typeIndex = (uint32_t) -1;
-		for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
-			if (!(req.memoryTypeBits & (1u << t)))
-				continue;
-			if (memProps.memoryTypes[t].propertyFlags
-					& VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-				typeIndex = t;
-		}
-		if (typeIndex == (uint32_t) -1) /** nothing device local, take any */
-			for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
-				if (req.memoryTypeBits & (1u << t))
-					typeIndex = t;
-		VkMemoryAllocateInfo mi;
-		memset(&mi, 0, sizeof(mi));
-		mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-		mi.allocationSize = req.size;
-		mi.memoryTypeIndex = typeIndex;
-		VkDeviceMemory memory = VK_NULL_HANDLE;
-		if (g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory) != VK_SUCCESS
-				|| g_vk.vkBindBufferMemory(s.device, buffer, memory, 0)
-						!= VK_SUCCESS) {
-			out << "Problem !!! allocation failed after " << s.buffers.size()
-					<< " chunk(s)" << std::endl;
-			if (memory != VK_NULL_HANDLE)
-				g_vk.vkFreeMemory(s.device, memory, NULL);
-			g_vk.vkDestroyBuffer(s.device, buffer, NULL);
-			break;
-		}
-		s.buffers.push_back(buffer);
-		s.bufferMemories.push_back(memory);
-	}
-	if (s.buffers.empty()) {
-		out << "FAILED (no buffers allocated)" << std::endl;
-		s.release();
-		return 1;
-	}
-	out << "allocated " << s.buffers.size() * chunkBytes << " bytes "
-			<< std::fixed << std::setprecision(2)
-			<< (double) (s.buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
-					1024.0) << " GB" << std::endl;
 
 	// ------------------------------------------------- host visible staging
 	{
@@ -864,18 +811,86 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	int nr = 0;
 	int memStart = 0;
 	size_t failedChunks = 0;
-	for (size_t b = 0; b < s.buffers.size(); b++) {
-		currentBuffer = b;
-
+	bool stopped = false;
+	for (unsigned long long b = 0; b < chunkLimit; b++) {
 		if (observer) {
 			ChunkResult started;
 			started.index = nr;
 			started.startMB = memStart;
 			started.endMB = memStart + chunkMB;
 			started.phase = CHUNK_STARTED;
-			observer(started);
+			if (!observer(started)) { /** Stop button was pressed */
+				stopped = true;
+				break;
+			}
 		}
 		memStart += chunkMB;
+
+		// allocate this chunk now, so the device memory grows chunk by
+		// chunk with the benchmark progress
+		VkBufferCreateInfo bc;
+		memset(&bc, 0, sizeof(bc));
+		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bc.size = chunkBytes;
+		bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+				| VK_BUFFER_USAGE_TRANSFER_DST_BIT
+				| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		VkResult aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
+		if (aerr == VK_SUCCESS) {
+			VkMemoryRequirements req;
+			memset(&req, 0, sizeof(req));
+			g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
+			/** prefer a device local (VRAM) memory type */
+			uint32_t typeIndex = (uint32_t) -1;
+			for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
+				if (!(req.memoryTypeBits & (1u << t)))
+					continue;
+				if (memProps.memoryTypes[t].propertyFlags
+						& VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+					typeIndex = t;
+			}
+			if (typeIndex == (uint32_t) -1) /** nothing device local, take any */
+				for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
+					if (req.memoryTypeBits & (1u << t))
+						typeIndex = t;
+			VkMemoryAllocateInfo mi;
+			memset(&mi, 0, sizeof(mi));
+			mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			mi.allocationSize = req.size;
+			mi.memoryTypeIndex = typeIndex;
+			aerr = g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory);
+			if (aerr == VK_SUCCESS)
+				aerr = g_vk.vkBindBufferMemory(s.device, buffer, memory, 0);
+		}
+		if (aerr != VK_SUCCESS) {
+			/** device memory used up (or the allocation failed): report
+			 * this chunk as failed and stop, like the allocation loops of
+			 * the other backends */
+			out << "Problem !!! allocation failed after " << s.buffers.size()
+					<< " chunk(s)" << std::endl;
+			if (memory != VK_NULL_HANDLE)
+				g_vk.vkFreeMemory(s.device, memory, NULL);
+			if (buffer != VK_NULL_HANDLE)
+				g_vk.vkDestroyBuffer(s.device, buffer, NULL);
+			if (observer) {
+				ChunkResult done;
+				done.phase = CHUNK_DONE;
+				done.index = nr;
+				done.startMB = memStart - chunkMB;
+				done.endMB = memStart;
+				done.ok = false;
+				done.error = "allocation failed";
+				observer(done);
+			}
+			failedChunks++;
+			break;
+		}
+		s.buffers.push_back(buffer);
+		s.bufferMemories.push_back(memory);
+		currentBuffer = b;
 
 		// point the descriptor set at this chunk
 		VkDescriptorBufferInfo dbi;
@@ -1011,7 +1026,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		nr++;
 	}
 
+	out << "allocated " << s.buffers.size() * chunkBytes << " bytes "
+			<< std::fixed << std::setprecision(2)
+			<< (double) (s.buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
+					1024.0) << " GB" << std::endl;
+
 	s.release();
+
+	if (stopped) {
+		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
+				<< std::endl;
+		return 2;
+	}
 
 	if (failedChunks == 0) {
 		out << "RESULT: OK (" << s.buffers.size() << " chunks verified, crc:"
