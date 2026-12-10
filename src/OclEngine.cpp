@@ -222,6 +222,15 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 		out << " (" << std::setw(4) << memStart << "-"  << std::setw(4) << (memStart + size) << ")MB";
 		memStart += size;
 
+		if (chunkObserver) {
+			ChunkResult started;
+			started.index = nr;
+			started.startMB = memStart - size;
+			started.endMB = memStart;
+			started.phase = CHUNK_STARTED;
+			chunkObserver(started);
+		}
+
 		chk.err = kernel.setArg(0, buffer);
 		chk.step = "setArg";
 
@@ -297,6 +306,7 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 
 		if (chunkObserver) {
 			ChunkResult result;
+			result.phase = CHUNK_DONE;
 			result.index = nr;
 			result.startMB = memStart - size;
 			result.endMB = memStart;

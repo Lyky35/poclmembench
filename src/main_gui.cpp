@@ -7,6 +7,7 @@
 // VRAM chunk grid.
 // ---------------------------------------------------------------------------
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <ctype.h>
 #include <cstring>
@@ -39,6 +40,21 @@ static const int WINDOW_H = 580;
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
 #define WM_APP_LOG       (WM_APP + 2) /** one log line, LPARAM = new std::string* */
 #define WM_APP_DONE      (WM_APP + 3) /** benchmark finished, wParam = result */
+#define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index */
+#define WM_APP_CHUNKDONE  (WM_APP + 5) /** chunk verified, wParam = index, LPARAM = new ChunkResult* */
+
+// VRAM chunk grid geometry (client coordinates)
+#define GRID_X    12
+#define GRID_Y    96
+#define GRID_W    753
+#define GRID_H    250
+#define LEGEND_H  22
+
+// chunk block colors, defrag style
+#define COLOR_CHUNK_IDLE    RGB(130, 130, 130) /** disabled gray before the test */
+#define COLOR_CHUNK_RUNNING RGB(120, 190, 255) /** light blue while benchmarking */
+#define COLOR_CHUNK_OK      RGB( 60, 175,  75) /** green when verified OK */
+#define COLOR_CHUNK_FAILED  RGB(215,  60,  50) /** red on crc/error/artifact failure */
 
 /** benchmark backends selectable in the GUI */
 enum Backend {
@@ -69,6 +85,27 @@ static HFONT g_logFont = NULL;
 static std::vector<PlatformEntry> g_platforms; /** cached enumeration result */
 static bool g_running = false;
 static bool g_logVisible = false;
+
+/** display state of one VRAM chunk block */
+enum ChunkState { CS_IDLE = 0, CS_RUNNING = 1, CS_OK = 2, CS_FAILED = 3 };
+
+static std::vector<ChunkState> g_chunkStates;
+static std::vector<ChunkResult> g_chunkResults;
+
+/** block layout of the chunk grid, computed from the chunk count */
+struct GridLayout {
+	int cell; /** block edge length in pixels */
+	int gap;  /** space between blocks in pixels */
+	int cols; /** blocks per row */
+	int rows; /** number of rows */
+};
+static GridLayout g_layout = { 0, 0, 0, 0 };
+
+static HFONT g_uiFont = NULL;
+static HBRUSH g_chunkBrushes[4] = { NULL, NULL, NULL, NULL };
+static HPEN g_chunkPen = NULL;
+static HWND g_popup = NULL;   /** chunk detail popup, created on first click */
+static std::string g_popupText; /** text displayed inside the popup */
 
 // ------------------------------------------------------------------ helpers
 
@@ -126,6 +163,254 @@ static const char *backendName(Backend b) {
 	case BACKEND_ROCM: return "ROCm";
 	default: return "OpenCL";
 	}
+}
+
+// ------------------------------------------------------------- chunk grid
+
+static void hideChunkPopup(); /** forward, defined in the popup section */
+
+/** currently selected chunk size in MB from the dropdown */
+static int currentChunkMB() {
+	int sel = (int) SendMessageA(g_chunkCombo, CB_GETCURSEL, 0, 0);
+	int mb = (int) SendMessageA(g_chunkCombo, CB_GETITEMDATA, (WPARAM) sel, 0);
+	return mb > 0 ? mb : CHUNK_SIZE_DEFAULT;
+}
+
+/**
+ * Pick a block size so that n blocks fit into the grid area, defrag style.
+ * Bigger chunks -> fewer, bigger blocks; smaller chunks -> more, smaller ones.
+ */
+static void computeLayout(size_t n) {
+	static const int cellSizes[] = { 18, 14, 10, 7, 5, 3, 2 };
+	const size_t nSizes = sizeof(cellSizes) / sizeof(cellSizes[0]);
+	g_layout.cell = 0;
+	g_layout.gap = 0;
+	g_layout.cols = 0;
+	g_layout.rows = 0;
+	if (n == 0)
+		return;
+	int availH = GRID_H - LEGEND_H;
+	for (size_t i = 0; i < nSizes; i++) {
+		int cell = cellSizes[i];
+		int gap = (cell >= 10) ? 3 : 2;
+		int cols = (GRID_W + gap) / (cell + gap);
+		int rows = (int) ((n + cols - 1) / cols);
+		if (rows * (cell + gap) - gap <= availH) {
+			g_layout.cell = cell;
+			g_layout.gap = gap;
+			g_layout.cols = cols;
+			g_layout.rows = rows;
+			return;
+		}
+	}
+	// fallback: smallest blocks, grid may need more room than available
+	int cell = cellSizes[nSizes - 1];
+	int gap = 2;
+	int cols = (GRID_W + gap) / (cell + gap);
+	g_layout.cell = cell;
+	g_layout.gap = gap;
+	g_layout.cols = cols;
+	g_layout.rows = (int) ((n + cols - 1) / cols);
+}
+
+/** schedule a repaint of the grid area */
+static void redrawGrid() {
+	if (!g_main)
+		return;
+	RECT rc = { GRID_X - 2, GRID_Y - 2, GRID_X + GRID_W + 2, GRID_Y + GRID_H + 2 };
+	InvalidateRect(g_main, &rc, FALSE);
+}
+
+/**
+ * (Re)build the chunk map for the selected device and chunk size:
+ * all blocks start disabled (gray), results are cleared.
+ */
+static void rebuildGrid() {
+	hideChunkPopup();
+	size_t n = 0;
+	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
+	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
+	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
+		const PlatformEntry &pe = g_platforms[p];
+		if (d < (int) pe.devices.size()) {
+			unsigned long mSIZE =
+					(unsigned long) currentChunkMB() * (1024ul * 1024ul);
+			if (mSIZE > 1) {
+				// same formula as OclEngine::AllocBuffers()
+				n = (size_t) (pe.devices[d].globalMem / (mSIZE - 1));
+				if (n > 100000)
+					n = 100000; // sanity cap
+			}
+		}
+	}
+	g_chunkStates.assign(n, CS_IDLE);
+	g_chunkResults.assign(n, ChunkResult());
+	computeLayout(n);
+	redrawGrid();
+}
+
+static void drawLegend(HDC hdc, int y) {
+	static const char *labels[4] = { "waiting", "running", "OK", "FAILED" };
+	int x = GRID_X;
+	HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
+	SetBkMode(hdc, TRANSPARENT);
+	SetTextColor(hdc, RGB(60, 60, 60));
+	for (int i = 0; i < 4; i++) {
+		HGDIOBJ oldBrush = SelectObject(hdc, g_chunkBrushes[i]);
+		Rectangle(hdc, x, y + 2, x + 11, y + 13);
+		SelectObject(hdc, oldBrush);
+		RECT tr = { x + 15, y, x + 15 + 80, y + 16 };
+		DrawTextA(hdc, labels[i], -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+		x += 100;
+	}
+	SelectObject(hdc, oldFont);
+}
+
+/** paint all chunk blocks plus the legend into hdc (absolute grid coords) */
+static void drawGrid(HDC hdc, int dx, int dy) {
+	if (g_chunkStates.empty()) {
+		HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
+		SetBkMode(hdc, TRANSPARENT);
+		SetTextColor(hdc, RGB(110, 110, 110));
+		RECT tr = { GRID_X + dx, GRID_Y + dy, GRID_X + GRID_W + dx,
+				GRID_Y + GRID_H + dy };
+		DrawTextA(hdc, "No chunk map yet - pick a device and run a test", -1,
+				&tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+		SelectObject(hdc, oldFont);
+		return;
+	}
+	HPEN pen = (g_layout.cell >= 5) ? g_chunkPen
+			: (HPEN) GetStockObject(NULL_PEN);
+	for (size_t i = 0; i < g_chunkStates.size(); i++) {
+		int row = (int) (i / g_layout.cols);
+		int col = (int) (i % g_layout.cols);
+		int x = GRID_X + col * (g_layout.cell + g_layout.gap) + dx;
+		int y = GRID_Y + row * (g_layout.cell + g_layout.gap) + dy;
+		HGDIOBJ oldBrush = SelectObject(hdc, g_chunkBrushes[g_chunkStates[i]]);
+		HGDIOBJ oldPen = SelectObject(hdc, pen);
+		RoundRect(hdc, x, y, x + g_layout.cell, y + g_layout.cell, 3, 3);
+		SelectObject(hdc, oldBrush);
+		SelectObject(hdc, oldPen);
+	}
+	// legend under the blocks when there is room
+	int legendY = GRID_Y + g_layout.rows * (g_layout.cell + g_layout.gap) + 4;
+	if (legendY + 14 <= GRID_Y + GRID_H)
+		drawLegend(hdc, legendY);
+}
+
+// -------------------------------------------------------- chunk detail popup
+
+static void hideChunkPopup() {
+	if (g_popup)
+		ShowWindow(g_popup, SW_HIDE);
+}
+
+static LRESULT CALLBACK popupProc(HWND h, UINT msg, WPARAM wParam,
+		LPARAM lParam) {
+	switch (msg) {
+	case WM_LBUTTONDOWN:
+		ShowWindow(h, SW_HIDE);
+		return 0;
+	case WM_KILLFOCUS:
+		ShowWindow(h, SW_HIDE);
+		return 0;
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+		HDC hdc = BeginPaint(h, &ps);
+		RECT rc;
+		GetClientRect(h, &rc);
+		FillRect(hdc, &rc, (HBRUSH) (COLOR_BTNFACE + 1));
+		// inset text area
+		RECT tr = rc;
+		InflateRect(&tr, -10, -8);
+		SetBkMode(hdc, TRANSPARENT);
+		HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
+		DrawTextA(hdc, g_popupText.c_str(), -1, &tr,
+				DT_LEFT | DT_TOP | DT_WORDBREAK);
+		SelectObject(hdc, oldFont);
+		DrawEdge(hdc, &rc, BDR_RAISEDOUTER | BDR_RAISEDINNER, BF_RECT);
+		EndPaint(h, &ps);
+		return 0;
+	}
+	default:
+		return DefWindowProcA(h, msg, wParam, lParam);
+	}
+}
+
+/** detail text shown when a chunk block is clicked */
+static std::string formatChunkDetail(const ChunkResult &r) {
+	char buf[160];
+	std::string s;
+	s += "Chunk ";
+	s += std::to_string(r.index);
+	s += "   ";
+	s += std::to_string(r.startMB);
+	s += " - ";
+	s += std::to_string(r.endMB);
+	s += " MB\n";
+	if (r.speedGbs > 0) {
+		snprintf(buf, sizeof(buf), "Speed:      %.2f GByte/s\n", r.speedGbs);
+		s += buf;
+	} else {
+		s += "Speed:      n/a\n";
+	}
+	snprintf(buf, sizeof(buf), "CRC:        0x%08x (expected 0x%08x)\n", r.crc,
+			r.expectedCrc);
+	s += buf;
+	if (r.artifacts > 0) {
+		snprintf(buf, sizeof(buf), "Artifacts:  %u words (first @ word %u)\n",
+				(unsigned) r.artifacts, (unsigned) r.firstBadWord);
+		s += buf;
+	} else {
+		s += "Artifacts:  none\n";
+	}
+	if (!r.error.empty()) {
+		s += "Error:      ";
+		s += r.error;
+		s += "\n";
+	}
+	s += r.ok ? "Status:     OK" : "Status:     FAILED";
+	return s;
+}
+
+/** show the detail popup near the clicked block (client coords x,y) */
+static void showChunkPopup(int x, int y, const ChunkResult &r) {
+	const int POPUP_W = 340;
+	const int POPUP_H = 160;
+	if (!g_popup) {
+		WNDCLASSA wc;
+		memset(&wc, 0, sizeof(wc));
+		wc.lpfnWndProc = popupProc;
+		wc.hInstance = (HINSTANCE) GetWindowLongPtrA(g_main, GWLP_HINSTANCE);
+		wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH) (COLOR_BTNFACE + 1);
+		wc.lpszClassName = "poclmembenchChunkPopup";
+		RegisterClassA(&wc);
+		g_popup = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+				wc.lpszClassName, NULL, WS_POPUP, 0, 0, POPUP_W, POPUP_H, NULL,
+				NULL, wc.hInstance, NULL);
+		if (!g_popup)
+			return;
+	}
+	g_popupText = formatChunkDetail(r);
+
+	// position next to the click, kept inside the screen
+	POINT pt = { x, y };
+	ClientToScreen(g_main, &pt);
+	int sx = pt.x + 14;
+	int sy = pt.y + 8;
+	int sw = GetSystemMetrics(SM_CXSCREEN);
+	int sh = GetSystemMetrics(SM_CYSCREEN);
+	if (sx + POPUP_W > sw)
+		sx = sw - POPUP_W;
+	if (sy + POPUP_H > sh)
+		sy = sh - POPUP_H;
+	if (sx < 0)
+		sx = 0;
+	if (sy < 0)
+		sy = 0;
+	MoveWindow(g_popup, sx, sy, POPUP_W, POPUP_H, TRUE);
+	ShowWindow(g_popup, SW_SHOWNOACTIVATE);
 }
 
 // ------------------------------------------------------- engine output capture
@@ -204,6 +489,16 @@ static DWORD WINAPI benchThread(LPVOID param) {
 						<< std::endl;
 			}
 			OclEngine engine(job->platform, job->device, os);
+			// forward per-chunk progress to the GUI grid
+			HWND hwnd = job->hwnd;
+			engine.setChunkObserver([hwnd](const ChunkResult &r) {
+				if (r.phase == CHUNK_STARTED) {
+					PostMessageA(hwnd, WM_APP_CHUNKSTART, r.index, 0);
+				} else {
+					PostMessageA(hwnd, WM_APP_CHUNKDONE, r.index,
+							(LPARAM) new ChunkResult(r));
+				}
+			});
 			os << "Selected device: " << engine.deviceName() << " ("
 					<< engine.globalMemory() / (1024ull * 1024ull * 1024ull)
 					<< " GB global memory)" << std::endl;
@@ -267,6 +562,7 @@ static void fillPlatformCombo() {
 		fillDeviceCombo(0);
 		EnableWindow(g_runButton, TRUE);
 		setStatus("Ready");
+		rebuildGrid();
 	} else {
 		EnableWindow(g_runButton, FALSE);
 		setStatus("No OpenCL platforms found");
@@ -301,6 +597,9 @@ static void startBenchmark() {
 			+ std::to_string(d) + ", backend " + backendName(backend)
 			+ ", chunk " + std::to_string(chunkMB) + " MB, repeats "
 			+ std::to_string(BENCH_REPEATS));
+
+	// reset the chunk map to "waiting" for the new run
+	rebuildGrid();
 
 	BenchJob *job = new BenchJob;
 	job->hwnd = g_main;
@@ -402,6 +701,16 @@ static void createControls(HWND hwnd) {
 	g_status = makeControl(STATUSCLASSNAME, "",
 			SBARS_SIZEGRIP | SBARS_TOOLTIPS, 0, WINDOW_H - 60, WINDOW_W, 24,
 			hwnd, ID_STATUS, uiFont);
+
+	// --- chunk grid resources
+	g_uiFont = uiFont;
+	g_chunkBrushes[CS_IDLE] = CreateSolidBrush(COLOR_CHUNK_IDLE);
+	g_chunkBrushes[CS_RUNNING] = CreateSolidBrush(COLOR_CHUNK_RUNNING);
+	g_chunkBrushes[CS_OK] = CreateSolidBrush(COLOR_CHUNK_OK);
+	g_chunkBrushes[CS_FAILED] = CreateSolidBrush(COLOR_CHUNK_FAILED);
+	g_chunkPen = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
+
+	rebuildGrid();
 }
 
 // ------------------------------------------------------------------ wndproc
@@ -440,6 +749,14 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		if (id == ID_PLATFORM_COMBO && code == CBN_SELCHANGE) {
 			fillDeviceCombo((int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0,
 					0));
+			if (!g_running)
+				rebuildGrid();
+			return 0;
+		}
+		if ((id == ID_DEVICE_COMBO || id == ID_CHUNK_COMBO)
+				&& code == CBN_SELCHANGE) {
+			if (!g_running)
+				rebuildGrid();
 			return 0;
 		}
 		return 0;
@@ -464,6 +781,73 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		g_running = false;
 		EnableWindow(g_runButton, TRUE);
 		setStatus(wParam == 0 ? "RESULT: OK" : "RESULT: FAILED");
+		return 0;
+	}
+
+	case WM_APP_CHUNKSTART: {
+		size_t i = (size_t) wParam;
+		if (i < g_chunkStates.size()) {
+			g_chunkStates[i] = CS_RUNNING;
+			redrawGrid();
+		}
+		return 0;
+	}
+
+	case WM_APP_CHUNKDONE: {
+		std::unique_ptr<ChunkResult> result((ChunkResult *) lParam);
+		size_t i = (size_t) wParam;
+		if (i < g_chunkStates.size()) {
+			g_chunkStates[i] = result->ok ? CS_OK : CS_FAILED;
+			g_chunkResults[i] = *result;
+			redrawGrid();
+		}
+		return 0;
+	}
+
+	case WM_PAINT: {
+		// double buffered painting of the chunk grid, clipped to the grid area
+		PAINTSTRUCT ps;
+		HDC hdc = BeginPaint(hwnd, &ps);
+		RECT gridRc = { GRID_X - 2, GRID_Y - 2, GRID_X + GRID_W + 2,
+				GRID_Y + GRID_H + 2 };
+		HRGN clip = CreateRectRgnIndirect(&gridRc);
+		SelectClipRgn(hdc, clip);
+		DeleteObject(clip);
+
+		HDC mem = CreateCompatibleDC(hdc);
+		HBITMAP bmp = CreateCompatibleBitmap(hdc, GRID_W + 4, GRID_H + 4);
+		HBITMAP oldBmp = (HBITMAP) SelectObject(mem, bmp);
+		RECT local = { 0, 0, GRID_W + 4, GRID_H + 4 };
+		FillRect(mem, &local, GetSysColorBrush(COLOR_BTNFACE));
+		drawGrid(mem, -(GRID_X - 2), -(GRID_Y - 2));
+		BitBlt(hdc, GRID_X - 2, GRID_Y - 2, GRID_W + 4, GRID_H + 4, mem, 0, 0,
+				SRCCOPY);
+		SelectObject(mem, oldBmp);
+		DeleteDC(mem);
+		DeleteObject(bmp);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+
+	case WM_LBUTTONDOWN: {
+		hideChunkPopup();
+		if (g_layout.cols <= 0 || g_chunkStates.empty())
+			return 0;
+		int x = GET_X_LPARAM(lParam);
+		int y = GET_Y_LPARAM(lParam);
+		int step = g_layout.cell + g_layout.gap;
+		if (x < GRID_X || y < GRID_Y)
+			return 0;
+		int col = (x - GRID_X) / step;
+		int row = (y - GRID_Y) / step;
+		// click must land inside a block, not in the gap
+		if (x - GRID_X - col * step > g_layout.cell
+				|| y - GRID_Y - row * step > g_layout.cell)
+			return 0;
+		size_t idx = (size_t) row * (size_t) g_layout.cols + (size_t) col;
+		if (idx >= g_chunkStates.size() || g_chunkStates[idx] == CS_IDLE)
+			return 0; // nothing verified for this chunk yet
+		showChunkPopup(x, y, g_chunkResults[idx]);
 		return 0;
 	}
 

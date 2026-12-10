@@ -9,6 +9,12 @@
 #include <vector>
 #include "cl2.hpp"
 
+/** when a chunk report was produced */
+enum ChunkPhase {
+	CHUNK_STARTED = 0, /** benchmarking of the chunk begins */
+	CHUNK_DONE = 1     /** chunk verified, all result fields are final */
+};
+
 /**
  * Verification result of a single benchmark chunk, reported to the observer
  * callback after the chunk was written, timed, read back and checked.
@@ -24,10 +30,11 @@ struct ChunkResult {
 	size_t artifacts;   /** number of words not holding the fill value */
 	size_t firstBadWord; /** index of the first artifact word */
 	std::string error;  /** OpenCL error description, empty when no error */
+	ChunkPhase phase;   /** CHUNK_STARTED or CHUNK_DONE */
 
 	ChunkResult() :
 			index(0), startMB(0), endMB(0), speedGbs(0), ok(false), crc(0),
-			expectedCrc(0), artifacts(0), firstBadWord(0) {
+			expectedCrc(0), artifacts(0), firstBadWord(0), phase(CHUNK_DONE) {
 	}
 };
 
