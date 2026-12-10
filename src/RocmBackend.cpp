@@ -7,9 +7,12 @@
 // installed shows the ROCm option as available. The HIP runtime API is a C
 // API, every entry point is resolved with GetProcAddress/dlsym.
 //
-// The fill is a hipMemset with 0x7D: every byte of the buffer equals 0x7D,
-// so every 32 bit word equals 0x7D7D7D7D = 125 - the same content the
-// OpenCL/CUDA/Vulkan kernels produce, so the host reference CRC matches.
+// The canonical fill is every 32 bit word = 125, i.e. the bytes 7D 00 00
+// 00 in memory. A single hipMemset writes one byte value everywhere (that
+// would give the words 0x7D7D7D7D, not 125), so the fill is two device
+// side passes: zero the buffer, then a 2D memset (width 1, pitch 4)
+// writes 0x7D into the first byte of every word. The content matches the
+// OpenCL/CUDA/Vulkan kernels, so the host reference CRC is the same.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <atomic>
@@ -55,6 +58,8 @@ typedef hipError_t (*PFN_hipMalloc)(void **, size_t);
 typedef hipError_t (*PFN_hipFree)(void *);
 typedef hipError_t (*PFN_hipMemcpy)(void *, const void *, size_t, int);
 typedef hipError_t (*PFN_hipMemset)(void *, int, size_t);
+typedef hipError_t (*PFN_hipMemset2D)(void *, size_t, int, size_t,
+		size_t);
 typedef hipError_t (*PFN_hipStreamCreate)(void **);
 typedef hipError_t (*PFN_hipStreamDestroy)(void *);
 typedef hipError_t (*PFN_hipEventCreate)(void **);
@@ -64,7 +69,8 @@ typedef hipError_t (*PFN_hipEventElapsedTime)(float *, void *, void *);
 typedef hipError_t (*PFN_hipEventDestroy)(void *);
 typedef const char * (*PFN_hipGetErrorString)(hipError_t);
 
-/** hipMemcpyKind value for device to host copies */
+/** hipMemcpyKind values for the host/device copies */
+const int HIP_MEMCPY_HTOH = 1;
 const int HIP_MEMCPY_DTOH = 2;
 
 /** all runtime entry points used by the backend */
@@ -83,6 +89,7 @@ struct HipApi {
 	PFN_hipFree hipFree;
 	PFN_hipMemcpy hipMemcpy;
 	PFN_hipMemset hipMemset;
+	PFN_hipMemset2D hipMemset2D;
 	PFN_hipStreamCreate hipStreamCreate;
 	PFN_hipStreamDestroy hipStreamDestroy;
 	PFN_hipEventCreate hipEventCreate;
@@ -101,7 +108,8 @@ struct HipApi {
 			hipInit(NULL), hipGetDeviceCount(NULL), hipDeviceGetName(NULL),
 			hipMemGetInfo(NULL),
 			hipSetDevice(NULL), hipMalloc(NULL), hipFree(NULL), hipMemcpy(NULL),
-			hipMemset(NULL), hipStreamCreate(NULL), hipStreamDestroy(NULL),
+			hipMemset(NULL), hipMemset2D(NULL), hipStreamCreate(NULL),
+			hipStreamDestroy(NULL),
 			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
 			hipEventElapsedTime(NULL), hipEventDestroy(NULL),
 			hipGetErrorString(NULL) {
@@ -143,6 +151,7 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 		hipFree = (PFN_hipFree) symbol("hipFree");
 		hipMemcpy = (PFN_hipMemcpy) symbol("hipMemcpy");
 		hipMemset = (PFN_hipMemset) symbol("hipMemset");
+		hipMemset2D = (PFN_hipMemset2D) symbol("hipMemset2D");
 		hipStreamCreate = (PFN_hipStreamCreate) symbol("hipStreamCreate");
 		hipStreamDestroy = (PFN_hipStreamDestroy) symbol("hipStreamDestroy");
 		hipEventCreate = (PFN_hipEventCreate) symbol("hipEventCreate");
@@ -156,7 +165,7 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 #undef HIP_GET
 		if (!hipGetDeviceCount || !hipDeviceGetName || !hipMemGetInfo
 				|| !hipMalloc
-				|| !hipFree || !hipMemcpy || !hipMemset)
+				|| !hipFree || !hipMemcpy || !hipMemset || !hipMemset2D)
 			return false;
 		return true;
 	}
@@ -164,7 +173,8 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 
 HipApi g_hip;
 
-/** value written by the fill: every byte 0x7D, every word 0x7D7D7D7D = 125 */
+/** canonical fill: every 32 bit word = 125 (bytes 7D 00 00 00); the
+ * 2D memset pass writes FILL_BYTE into the first byte of every word */
 const int FILL_VALUE = 125;
 const int FILL_BYTE = 0x7D;
 
@@ -316,6 +326,42 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> chunksDone(0);
 	std::mutex outMutex;
 
+	// host pattern for the H2D fallback fill, built once up front so the
+	// parallel workers never touch it concurrently
+	std::vector<unsigned char> pattern;
+	{
+		const size_t patBytes = std::min<size_t>(mSIZE, 4u * 1024u * 1024u);
+		pattern.assign(patBytes, 0);
+		unsigned int *words = (unsigned int *) pattern.data();
+		for (size_t w = 0; w < patBytes / 4; w++)
+			words[w] = FILL_VALUE;
+	}
+	/**
+	 * Fill one chunk with the canonical content (every word = 125).
+	 * Two device side passes: zero everything, then hipMemset2D with
+	 * width 1 and pitch 4 writes 0x7D into the first byte of every word,
+	 * giving the byte pattern 7D 00 00 00 = the little endian word 125.
+	 * If the runtime rejects that pattern, fall back to copying the host
+	 * pattern buffer over the chunk - correct content, but PCIe bound
+	 * instead of VRAM speed.
+	 */
+	auto fillChunk = [&](void *dptr) -> hipError_t {
+		hipError_t e = g_hip.hipMemset(dptr, 0x00, mSIZE);
+		if (e != 0)
+			return e;
+		e = g_hip.hipMemset2D(dptr, 4, FILL_BYTE, 1, mSIZE / 4);
+		if (e == 0)
+			return 0;
+		for (size_t off = 0; off < mSIZE; off += pattern.size()) {
+			const size_t n = std::min(mSIZE - off, pattern.size());
+			e = g_hip.hipMemcpy((unsigned char *) dptr + off, pattern.data(),
+					n, HIP_MEMCPY_HTOH);
+			if (e != 0)
+				return e;
+		}
+		return 0;
+	};
+
 	auto runRange = [&](size_t begin, size_t end) {
 		// the runtime keeps the current device per thread: every worker
 		// selects its device itself
@@ -346,10 +392,10 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			}
 
 			// fill + time: one warmup, then the timed passes
-			hipError_t err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+			hipError_t err = fillChunk(dptr);
 			if (err == 0 && haveStream && haveEvents) {
 				g_hip.hipEventRecord(evStart, stream);
-				err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+				err = fillChunk(dptr);
 				g_hip.hipEventRecord(evEnd, stream);
 				if (g_hip.hipEventSynchronize(evEnd) != 0)
 					err = 1;
@@ -358,7 +404,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			double totalMs = 0;
 			for (int i = 0; i < repeats && timingOk; i++) {
 				auto t0 = std::chrono::steady_clock::now();
-				err = g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+				err = fillChunk(dptr);
 				auto t1 = std::chrono::steady_clock::now();
 				if (err != 0) {
 					timingOk = false;
@@ -367,7 +413,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				if (haveStream && haveEvents) {
 					float ms = 0;
 					g_hip.hipEventRecord(evStart, stream);
-					g_hip.hipMemset(dptr, FILL_BYTE, mSIZE);
+					fillChunk(dptr);
 					g_hip.hipEventRecord(evEnd, stream);
 					if (g_hip.hipEventSynchronize(evEnd) == 0
 							&& g_hip.hipEventElapsedTime(&ms, evStart, evEnd) == 0)
