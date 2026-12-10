@@ -1,0 +1,434 @@
+// ---------------------------------------------------------------------------
+// poclmembench WinGUI - CUDA memory benchmark backend
+//
+// Talks to the NVIDIA driver through nvcuda.dll which is loaded dynamically
+// at runtime (LoadLibrary + GetProcAddress), so linking needs no CUDA SDK.
+// The fill kernel arrives as embedded PTX and is JIT compiled by the driver.
+// ---------------------------------------------------------------------------
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "CudaBackend.hpp"
+#include "Crc32.hpp"
+#include "CudaKernelPTX.hpp"
+
+namespace {
+
+// ------------------------------------------------------- CUDA driver API types
+typedef int CUresult;
+typedef int CUdevice;
+typedef struct CUctx_st *CUcontext;
+typedef struct CUmod_st *CUmodule;
+typedef struct CUfunc_st *CUfunction;
+typedef struct CUstream_st *CUstream;
+typedef struct CUevent_st *CUevent;
+typedef unsigned long long CUdeviceptr;
+
+typedef CUresult (*PFN_cuInit)(unsigned);
+typedef CUresult (*PFN_cuDeviceGetCount)(int *);
+typedef CUresult (*PFN_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (*PFN_cuDeviceGetName)(char *, int, CUdevice);
+typedef CUresult (*PFN_cuDeviceTotalMem)(size_t *, CUdevice);
+typedef CUresult (*PFN_cuCtxCreate)(CUcontext *, unsigned, CUdevice);
+typedef CUresult (*PFN_cuCtxDestroy)(CUcontext);
+typedef CUresult (*PFN_cuMemAlloc)(CUdeviceptr *, size_t);
+typedef CUresult (*PFN_cuMemFree)(CUdeviceptr);
+typedef CUresult (*PFN_cuModuleLoadData)(CUmodule *, const void *);
+typedef CUresult (*PFN_cuModuleGetFunction)(CUfunction *, CUmodule,
+		const char *);
+typedef CUresult (*PFN_cuModuleUnload)(CUmodule);
+typedef CUresult (*PFN_cuEventCreate)(CUevent *, unsigned);
+typedef CUresult (*PFN_cuEventRecord)(CUevent, CUcontext);
+typedef CUresult (*PFN_cuEventSynchronize)(CUevent);
+typedef CUresult (*PFN_cuEventElapsedTime)(float *, CUevent, CUevent);
+typedef CUresult (*PFN_cuEventDestroy)(CUevent);
+typedef CUresult (*PFN_cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
+typedef CUresult (*PFN_cuLaunchKernel)(CUfunction, unsigned, unsigned,
+		unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **,
+		void **);
+
+/** all driver entry points used by the backend */
+struct CudaApi {
+	HMODULE dll;
+	PFN_cuInit cuInit;
+	PFN_cuDeviceGetCount cuDeviceGetCount;
+	PFN_cuDeviceGet cuDeviceGet;
+	PFN_cuDeviceGetName cuDeviceGetName;
+	PFN_cuDeviceTotalMem cuDeviceTotalMem;
+	PFN_cuCtxCreate cuCtxCreate;
+	PFN_cuCtxDestroy cuCtxDestroy;
+	PFN_cuMemAlloc cuMemAlloc;
+	PFN_cuMemFree cuMemFree;
+	PFN_cuModuleLoadData cuModuleLoadData;
+	PFN_cuModuleGetFunction cuModuleGetFunction;
+	PFN_cuModuleUnload cuModuleUnload;
+	PFN_cuEventCreate cuEventCreate;
+	PFN_cuEventRecord cuEventRecord;
+	PFN_cuEventSynchronize cuEventSynchronize;
+	PFN_cuEventElapsedTime cuEventElapsedTime;
+	PFN_cuEventDestroy cuEventDestroy;
+	PFN_cuMemcpyDtoH cuMemcpyDtoH;
+	PFN_cuLaunchKernel cuLaunchKernel;
+
+	CudaApi() :
+			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
+			cuDeviceGetName(NULL), cuDeviceTotalMem(NULL), cuCtxCreate(NULL),
+			cuCtxDestroy(NULL), cuMemAlloc(NULL), cuMemFree(NULL),
+			cuModuleLoadData(NULL), cuModuleGetFunction(NULL),
+			cuModuleUnload(NULL), cuEventCreate(NULL), cuEventRecord(NULL),
+			cuEventSynchronize(NULL), cuEventElapsedTime(NULL),
+			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL) {
+	}
+
+	bool load() {
+		if (dll)
+			return true;
+		dll = LoadLibraryA("nvcuda.dll");
+		if (!dll)
+			return false;
+		cuInit = (PFN_cuInit) GetProcAddress(dll, "cuInit");
+		cuDeviceGetCount = (PFN_cuDeviceGetCount) GetProcAddress(dll,
+				"cuDeviceGetCount");
+		cuDeviceGet = (PFN_cuDeviceGet) GetProcAddress(dll, "cuDeviceGet");
+		cuDeviceGetName = (PFN_cuDeviceGetName) GetProcAddress(dll,
+				"cuDeviceGetName");
+		cuDeviceTotalMem = (PFN_cuDeviceTotalMem) GetProcAddress(dll,
+				"cuDeviceTotalMem_v2");
+		cuCtxCreate = (PFN_cuCtxCreate) GetProcAddress(dll, "cuCtxCreate_v2");
+		cuCtxDestroy = (PFN_cuCtxDestroy) GetProcAddress(dll, "cuCtxDestroy_v2");
+		cuMemAlloc = (PFN_cuMemAlloc) GetProcAddress(dll, "cuMemAlloc_v2");
+		cuMemFree = (PFN_cuMemFree) GetProcAddress(dll, "cuMemFree_v2");
+		cuModuleLoadData = (PFN_cuModuleLoadData) GetProcAddress(dll,
+				"cuModuleLoadData");
+		cuModuleGetFunction = (PFN_cuModuleGetFunction) GetProcAddress(dll,
+				"cuModuleGetFunction");
+		cuModuleUnload = (PFN_cuModuleUnload) GetProcAddress(dll,
+				"cuModuleUnload");
+		cuEventCreate = (PFN_cuEventCreate) GetProcAddress(dll, "cuEventCreate");
+		cuEventRecord = (PFN_cuEventRecord) GetProcAddress(dll, "cuEventRecord");
+		cuEventSynchronize = (PFN_cuEventSynchronize) GetProcAddress(dll,
+				"cuEventSynchronize");
+		cuEventElapsedTime = (PFN_cuEventElapsedTime) GetProcAddress(dll,
+				"cuEventElapsedTime");
+		cuEventDestroy = (PFN_cuEventDestroy) GetProcAddress(dll,
+				"cuEventDestroy_v2");
+		cuMemcpyDtoH = (PFN_cuMemcpyDtoH) GetProcAddress(dll, "cuMemcpyDtoH_v2");
+		cuLaunchKernel = (PFN_cuLaunchKernel) GetProcAddress(dll,
+				"cuLaunchKernel");
+		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
+				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
+				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
+				|| !cuModuleGetFunction || !cuModuleUnload || !cuEventCreate
+				|| !cuEventRecord || !cuEventSynchronize || !cuEventElapsedTime
+				|| !cuEventDestroy || !cuMemcpyDtoH || !cuLaunchKernel) {
+			FreeLibrary(dll);
+			dll = NULL;
+			return false;
+		}
+		return true;
+	}
+};
+
+CudaApi g_cuda;
+
+/** value written by the fill kernel, 125 = 0x7D per byte of the int4 */
+const int FILL_VALUE = 125;
+const unsigned BLOCK_SIZE = 256;
+
+std::string toHex(uint32_t value) {
+	std::ostringstream os;
+	os << "0x" << std::hex << std::setw(8) << std::setfill('0') << value;
+	return os.str();
+}
+
+}
+
+// ---------------------------------------------------------------------------
+namespace cudaBackend {
+
+bool compiledIn() {
+	return true; // driver API is loaded dynamically, always available in code
+}
+
+bool available() {
+	if (!g_cuda.load())
+		return false;
+	if (g_cuda.cuInit(0) != 0)
+		return false;
+	int count = 0;
+	if (g_cuda.cuDeviceGetCount(&count) != 0)
+		return false;
+	return count > 0;
+}
+
+std::vector<BackendDeviceInfo> enumerate() {
+	std::vector<BackendDeviceInfo> list;
+	if (!available())
+		return list;
+	int count = 0;
+	g_cuda.cuDeviceGetCount(&count);
+	for (int i = 0; i < count; i++) {
+		CUdevice dev = 0;
+		if (g_cuda.cuDeviceGet(&dev, i) != 0)
+			continue;
+		char name[256];
+		memset(name, 0, sizeof(name));
+		g_cuda.cuDeviceGetName(name, sizeof(name), dev);
+		size_t mem = 0;
+		g_cuda.cuDeviceTotalMem(&mem, dev);
+		BackendDeviceInfo info;
+		info.name = name;
+		info.vendor = "NVIDIA Corporation";
+		info.globalMem = (unsigned long long) mem;
+		info.isGpu = true;
+		info.kind = BACKEND_CUDA;
+		list.push_back(info);
+	}
+	return list;
+}
+
+int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
+		const ChunkObserver &observer) {
+	if (chunkMB <= 0 || repeats <= 0) {
+		out << "FAILED (invalid chunk size or repeats)" << std::endl;
+		return 1;
+	}
+	if (!g_cuda.load()) {
+		out << "FAILED (nvcuda.dll could not be loaded)" << std::endl;
+		return 1;
+	}
+	if (g_cuda.cuInit(0) != 0) {
+		out << "FAILED (cuInit)" << std::endl;
+		return 1;
+	}
+	int count = 0;
+	g_cuda.cuDeviceGetCount(&count);
+	if (deviceIdx < 0 || deviceIdx >= count) {
+		out << "FAILED (CUDA device " << deviceIdx << " not found)" << std::endl;
+		return 1;
+	}
+
+	CUdevice dev = 0;
+	g_cuda.cuDeviceGet(&dev, deviceIdx);
+	char deviceName[256];
+	memset(deviceName, 0, sizeof(deviceName));
+	g_cuda.cuDeviceGetName(deviceName, sizeof(deviceName), dev);
+	size_t totalMem = 0;
+	g_cuda.cuDeviceTotalMem(&totalMem, dev);
+
+	CUcontext ctx = NULL;
+	if (g_cuda.cuCtxCreate(&ctx, 0, dev) != 0) {
+		out << "FAILED (cuCtxCreate)" << std::endl;
+		return 1;
+	}
+
+	// JIT compile the embedded PTX and resolve the fill kernel
+	CUmodule module = NULL;
+	CUfunction function = NULL;
+	CUresult r = g_cuda.cuModuleLoadData(&module, CUDA_FILL_KERNEL_PTX);
+	if (r == 0)
+		r = g_cuda.cuModuleGetFunction(&function, module, "membench_fill");
+	if (r != 0 || !function) {
+		out << "FAILED (kernel JIT/load, cu result " << r
+				<< ", requires a Turing or newer GPU with a current driver)"
+				<< std::endl;
+		g_cuda.cuCtxDestroy(ctx);
+		return 1;
+	}
+
+	// allocate chunks until the device memory is used up, same formula as
+	// OclEngine::AllocBuffers()
+	const unsigned long long chunkBytes =
+			(unsigned long long) chunkMB * 1024ull * 1024ull;
+	std::vector<CUdeviceptr> buffers;
+	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
+		CUdeviceptr p = 0;
+		if (g_cuda.cuMemAlloc(&p, (size_t) chunkBytes) == 0) {
+			buffers.push_back(p);
+		} else {
+			out << "Problem !!! allocation failed after " << buffers.size()
+					<< " chunk(s)" << std::endl;
+			break;
+		}
+	}
+	if (buffers.empty()) {
+		out << "FAILED (no buffers allocated)" << std::endl;
+		g_cuda.cuModuleUnload(module);
+		g_cuda.cuCtxDestroy(ctx);
+		return 1;
+	}
+	out << "allocated " << buffers.size() * chunkBytes << " bytes "
+			<< std::fixed << std::setprecision(2)
+			<< (double) (buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
+					1024.0) << " GB" << std::endl;
+
+	const unsigned long long mSIZE = chunkBytes;
+	const int mCOUNT = (int) (mSIZE / sizeof(int)); // number of int32 words
+	const int vectorCount = (int) (mSIZE / 16);     // number of int4 vectors
+
+	// host side reference content (every byte 0x7D = int 125) and expected CRC
+	std::vector<unsigned char> host((size_t) mSIZE, 0x7D);
+	uint32_t expectedCrc = crc32::compute(host.data(), (size_t) mSIZE);
+
+	out << "Running Bench test on:" << deviceName << std::endl;
+
+	CUevent evStart = NULL, evEnd = NULL;
+	g_cuda.cuEventCreate(&evStart, 0);
+	g_cuda.cuEventCreate(&evEnd, 0);
+
+	const unsigned grid =
+			(unsigned) ((vectorCount + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+	int nr = 0;
+	int memStart = 0;
+	size_t failedChunks = 0;
+	for (size_t b = 0; b < buffers.size(); b++) {
+		CUdeviceptr dptr = buffers[b];
+
+		if (observer) {
+			ChunkResult started;
+			started.index = nr;
+			started.startMB = memStart;
+			started.endMB = memStart + chunkMB;
+			started.phase = CHUNK_STARTED;
+			observer(started);
+		}
+		memStart += chunkMB;
+
+		// kernel parameters: destination pointer + element count
+		int n = vectorCount;
+		void *args[2] = { &dptr, &n };
+
+		// warmup
+		CUresult err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+				1, 1, 0, NULL, args, NULL);
+		if (err == 0) {
+			g_cuda.cuEventRecord(evStart, ctx);
+			g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE, 1, 1, 0,
+					NULL, args, NULL);
+			g_cuda.cuEventRecord(evEnd, ctx);
+			g_cuda.cuEventSynchronize(evEnd);
+		}
+
+		// timed runs
+		bool timingOk = (err == 0);
+		double totalMs = 0;
+		for (int i = 0; i < repeats && timingOk; i++) {
+			g_cuda.cuEventRecord(evStart, ctx);
+			err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE, 1, 1,
+					0, NULL, args, NULL);
+			if (err != 0) {
+				timingOk = false;
+				break;
+			}
+			g_cuda.cuEventRecord(evEnd, ctx);
+			if (g_cuda.cuEventSynchronize(evEnd) != 0) {
+				timingOk = false;
+				break;
+			}
+			float ms = 0;
+			g_cuda.cuEventElapsedTime(&ms, evStart, evEnd);
+			totalMs += ms;
+		}
+
+		// read the whole chunk back to the host
+		bool readOk = false;
+		if (timingOk) {
+			std::fill(host.begin(), host.end(), (unsigned char) 0);
+			err = g_cuda.cuMemcpyDtoH(host.data(), dptr, (size_t) mSIZE);
+			readOk = (err == 0);
+		}
+
+		// crc + artifact check of the read back content
+		uint32_t crc = 0;
+		size_t artifacts = 0;
+		size_t firstBadWord = 0;
+		if (readOk) {
+			crc = crc32::compute(host.data(), (size_t) mSIZE);
+			const int *words = (const int *) host.data();
+			for (int w = 0; w < mCOUNT; w++) {
+				if (words[w] != FILL_VALUE) {
+					if (artifacts == 0)
+						firstBadWord = w;
+					artifacts++;
+				}
+			}
+		}
+
+		double avgMs = totalMs / repeats;
+		bool ok = timingOk && readOk && artifacts == 0
+				&& crc == expectedCrc;
+
+		out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
+				<< (memStart - chunkMB) << "-" << std::setw(4) << memStart
+				<< ")MB";
+		out << " Speed: ";
+		if (timingOk && avgMs > 0)
+			out << std::fixed << std::setprecision(2) << mSIZE / avgMs
+					/ pow(2, 20) << " GByte/s ";
+		else
+			out << "n/a ";
+		out << "crc:" << toHex(crc) << " ";
+		if (!timingOk)
+			out << "error:cu result " << err << " ";
+		else if (!readOk)
+			out << "error:cuMemcpyDtoH failed ";
+		if (artifacts > 0)
+			out << "artifacts:" << artifacts << "(first@" << firstBadWord << ") ";
+		if (readOk && crc != expectedCrc)
+			out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+		out << (ok ? "OK" : "FAILED") << std::endl;
+
+		if (!ok)
+			failedChunks++;
+
+		if (observer) {
+			ChunkResult done;
+			done.phase = CHUNK_DONE;
+			done.index = nr;
+			done.startMB = memStart - chunkMB;
+			done.endMB = memStart;
+			done.speedGbs = (timingOk && avgMs > 0)
+					? mSIZE / avgMs / pow(2, 20) : 0;
+			done.ok = ok;
+			done.crc = crc;
+			done.expectedCrc = expectedCrc;
+			done.artifacts = artifacts;
+			done.firstBadWord = firstBadWord;
+			if (!timingOk)
+				done.error = "cu result " + std::to_string(err);
+			else if (!readOk)
+				done.error = "cuMemcpyDtoH failed";
+			observer(done);
+		}
+		nr++;
+	}
+
+	// cleanup
+	for (size_t b = 0; b < buffers.size(); b++)
+		g_cuda.cuMemFree(buffers[b]);
+	if (evStart)
+		g_cuda.cuEventDestroy(evStart);
+	if (evEnd)
+		g_cuda.cuEventDestroy(evEnd);
+	g_cuda.cuModuleUnload(module);
+	g_cuda.cuCtxDestroy(ctx);
+
+	if (failedChunks == 0) {
+		out << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"
+				<< toHex(expectedCrc) << ")" << std::endl;
+		return 0;
+	}
+	out << "RESULT: FAILED (" << failedChunks << "/" << buffers.size()
+			<< " chunks with crc/error/artifact problems)" << std::endl;
+	return 1;
+}
+
+}

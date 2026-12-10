@@ -18,6 +18,9 @@
 #include <vector>
 
 #include "OclEngine.hpp"
+#include "BenchBackend.hpp"
+#include "CudaBackend.hpp"
+#include "RocmBackend.hpp"
 
 // ---------------------------------------------------------------- constants
 static const char *APP_TITLE = "poclmembench 2.0 - WinGUI";
@@ -42,6 +45,7 @@ static const int WINDOW_H = 580;
 #define WM_APP_DONE      (WM_APP + 3) /** benchmark finished, wParam = result */
 #define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index */
 #define WM_APP_CHUNKDONE  (WM_APP + 5) /** chunk verified, wParam = index, LPARAM = new ChunkResult* */
+#define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm available */
 
 // VRAM chunk grid geometry (client coordinates)
 #define GRID_X    12
@@ -55,13 +59,6 @@ static const int WINDOW_H = 580;
 #define COLOR_CHUNK_RUNNING RGB(120, 190, 255) /** light blue while benchmarking */
 #define COLOR_CHUNK_OK      RGB( 60, 175,  75) /** green when verified OK */
 #define COLOR_CHUNK_FAILED  RGB(215,  60,  50) /** red on crc/error/artifact failure */
-
-/** benchmark backends selectable in the GUI */
-enum Backend {
-	BACKEND_OPENCL = 0,
- BACKEND_CUDA = 1,
-	BACKEND_ROCM = 2
-};
 
 /** chunk size choices offered in the dropdown, in MB */
 static const int CHUNK_SIZES[] = { 16, 32, 64, 128, 256, 512 };
@@ -149,7 +146,7 @@ static void setLogVisible(bool visible) {
 	SetWindowTextA(g_logButton, visible ? "Log  \x96  hide" : "Log  \x96  show");
 }
 
-static Backend selectedBackend() {
+static BackendKind selectedBackend() {
 	if (SendMessage(g_radioCuda, BM_GETCHECK, 0, 0) == BST_CHECKED)
 		return BACKEND_CUDA;
 	if (SendMessage(g_radioRocm, BM_GETCHECK, 0, 0) == BST_CHECKED)
@@ -157,7 +154,7 @@ static Backend selectedBackend() {
 	return BACKEND_OPENCL;
 }
 
-static const char *backendName(Backend b) {
+static const char *backendName(BackendKind b) {
 	switch (b) {
 	case BACKEND_CUDA: return "CUDA";
 	case BACKEND_ROCM: return "ROCm";
@@ -469,60 +466,98 @@ struct BenchJob {
 	HWND hwnd;
 	int platform;
 	int device;
-	Backend backend;
+	std::string deviceName; /** OpenCL device name, for CUDA/ROCm mapping */
+	BackendKind backend;
 	int chunkMB;
 	int repeats;
 };
 
-/** benchmark worker: runs the engine and streams its output to the GUI */
+/**
+ * Map the OpenCL device selected in the dropdown to a device index of the
+ * CUDA/ROCm backend by name, fallback to the first device of that backend.
+ */
+static int mapDeviceIndex(BackendKind kind, const std::string &name) {
+	std::vector<BackendDeviceInfo> list;
+	if (kind == BACKEND_CUDA)
+		list = cudaBackend::enumerate();
+	else if (kind == BACKEND_ROCM)
+		list = rocmBackend::enumerate();
+	for (size_t i = 0; i < list.size(); i++)
+		if (list[i].name == name)
+			return (int) i;
+	return list.empty() ? -1 : 0;
+}
+
+/** benchmark worker: runs the selected backend and streams its output to the GUI */
 static DWORD WINAPI benchThread(LPVOID param) {
 	std::unique_ptr<BenchJob> job(static_cast<BenchJob *> (param));
 	LogStreamBuf buf;
 	buf.attach(job->hwnd);
+	HWND hwnd = job->hwnd;
+
+	// per chunk observer shared by all backends, drives the VRAM grid
+	ChunkObserver observer = [hwnd](const ChunkResult &r) {
+		if (r.phase == CHUNK_STARTED) {
+			PostMessageA(hwnd, WM_APP_CHUNKSTART, r.index, 0);
+		} else {
+			PostMessageA(hwnd, WM_APP_CHUNKDONE, r.index,
+					(LPARAM) new ChunkResult(r));
+		}
+	};
 
 	{
 		std::ostream os(&buf);
 		try {
-			if (job->backend != BACKEND_OPENCL) {
-				os << "Backend " << backendName(job->backend)
-						<< " is not available in this build, falling back to OpenCL"
-						<< std::endl;
+			int result = 1;
+			if (job->backend == BACKEND_CUDA) {
+				int idx = mapDeviceIndex(BACKEND_CUDA, job->deviceName);
+				if (idx < 0)
+					os << "FAILED (no CUDA device found)" << std::endl;
+				else
+					result = cudaBackend::run(idx, job->chunkMB, job->repeats,
+							os, observer);
+			} else if (job->backend == BACKEND_ROCM) {
+				int idx = mapDeviceIndex(BACKEND_ROCM, job->deviceName);
+				if (idx < 0)
+					os << "FAILED (no ROCm device found)" << std::endl;
+				else
+					result = rocmBackend::run(idx, job->chunkMB, job->repeats,
+							os, observer);
+			} else {
+				OclEngine engine(job->platform, job->device, os);
+				engine.setChunkObserver(observer);
+				os << "Selected device: " << engine.deviceName() << " ("
+						<< engine.globalMemory() / (1024ull * 1024ull * 1024ull)
+						<< " GB global memory)" << std::endl;
+				engine.clinfo(os);
+				result = engine.RunBench1("membench_write", job->chunkMB,
+						job->repeats);
 			}
-			OclEngine engine(job->platform, job->device, os);
-			// forward per-chunk progress to the GUI grid
-			HWND hwnd = job->hwnd;
-			engine.setChunkObserver([hwnd](const ChunkResult &r) {
-				if (r.phase == CHUNK_STARTED) {
-					PostMessageA(hwnd, WM_APP_CHUNKSTART, r.index, 0);
-				} else {
-					PostMessageA(hwnd, WM_APP_CHUNKDONE, r.index,
-							(LPARAM) new ChunkResult(r));
-				}
-			});
-			os << "Selected device: " << engine.deviceName() << " ("
-					<< engine.globalMemory() / (1024ull * 1024ull * 1024ull)
-					<< " GB global memory)" << std::endl;
-			engine.clinfo(os);
-			int result = engine.RunBench1("membench_write", job->chunkMB,
-					job->repeats);
-			PostMessageA(job->hwnd, WM_APP_DONE, result, 0);
+			PostMessageA(hwnd, WM_APP_DONE, result, 0);
 		} catch (const std::exception &e) {
 			os << "ERROR: " << e.what() << std::endl;
-			PostMessageA(job->hwnd, WM_APP_DONE, 1, 0);
+			PostMessageA(hwnd, WM_APP_DONE, 1, 0);
 		} catch (...) {
 			os << "ERROR: unknown exception" << std::endl;
-			PostMessageA(job->hwnd, WM_APP_DONE, 1, 0);
+			PostMessageA(hwnd, WM_APP_DONE, 1, 0);
 		}
 	}
 	return 0;
 }
 
-/** OpenCL enumeration runs off the UI thread so a broken driver can't hang it */
+/** OpenCL enumeration + backend probing run off the UI thread */
 static DWORD WINAPI enumThread(LPVOID param) {
 	(void) param;
 	std::vector<PlatformEntry> *box =
 			new std::vector<PlatformEntry>(OclEngine::enumeratePlatforms());
 	PostMessageA(g_main, WM_APP_PLATFORMS, 0, (LPARAM) box);
+	// probe the non OpenCL backends (driver calls, keep them off the UI thread)
+	int flags = 0;
+	if (cudaBackend::available())
+		flags |= 1;
+	if (rocmBackend::available())
+		flags |= 2;
+	PostMessageA(g_main, WM_APP_BACKENDS, flags, 0);
 	return 0;
 }
 
@@ -586,11 +621,17 @@ static void startBenchmark() {
 	if (chunkMB <= 0)
 		chunkMB = CHUNK_SIZE_DEFAULT;
 
-	Backend backend = selectedBackend();
+	BackendKind backend = selectedBackend();
 	g_running = true;
 	EnableWindow(g_runButton, FALSE);
 	setLogVisible(true);
 	setStatus("Running benchmark...");
+
+	// OpenCL device name, used to map the selection onto CUDA/ROCm devices
+	std::string deviceName;
+	if (p < (int) g_platforms.size()
+			&& d < (int) g_platforms[p].devices.size())
+		deviceName = g_platforms[p].devices[d].name;
 
 	appendLog("================================================================");
 	appendLog("Run: platform " + std::to_string(p) + ", device "
@@ -605,6 +646,7 @@ static void startBenchmark() {
 	job->hwnd = g_main;
 	job->platform = p;
 	job->device = d;
+	job->deviceName = deviceName;
 	job->backend = backend;
 	job->chunkMB = chunkMB;
 	job->repeats = BENCH_REPEATS;
@@ -781,6 +823,13 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		g_running = false;
 		EnableWindow(g_runButton, TRUE);
 		setStatus(wParam == 0 ? "RESULT: OK" : "RESULT: FAILED");
+		return 0;
+	}
+
+	case WM_APP_BACKENDS: {
+		// enable only the backends that are actually present on this machine
+		EnableWindow(g_radioCuda, (wParam & 1) != 0);
+		EnableWindow(g_radioRocm, (wParam & 2) != 0);
 		return 0;
 	}
 

@@ -1,0 +1,43 @@
+#ifndef CUDABACKEND_H_
+#define CUDABACKEND_H_
+#include <vector>
+#include "BenchBackend.hpp"
+
+/**
+ * CUDA memory benchmark backend.
+ *
+ * Uses the CUDA driver API which is loaded dynamically from nvcuda.dll at
+ * runtime, so the binary has no link time dependency on any CUDA toolkit.
+ * The fill kernel is embedded as PTX text (see src/CudaKernelPTX.hpp) and
+ * JIT compiled by the driver - requires an NVIDIA Turing or newer GPU and a
+ * driver from the CUDA 13.x era or newer.
+ */
+namespace cudaBackend {
+
+/** the CUDA backend is always compiled in (dynamic loading), so true */
+bool compiledIn();
+
+/** true when nvcuda.dll loads and at least one CUDA device is present */
+bool available();
+
+/** all CUDA devices, empty when unavailable */
+std::vector<BackendDeviceInfo> enumerate();
+
+/**
+ * Run the fill benchmark on one CUDA device, mirroring OclEngine::RunBench1:
+ * chunks are allocated until the device memory is used up, every chunk is
+ * warmed up, timed with CUDA events, read back and checked with a CRC and an
+ * artifact scan.
+ * @param device index into enumerate()
+ * @param chunkMB chunk size in MB
+ * @param repeats number of timed kernel launches per chunk
+ * @param out progress output, same format as the console tool
+ * @param observer optional per chunk callback for the GUI grid
+ * @return 0 when all chunks passed, 1 when FAILED was reported
+ */
+int run(int device, int chunkMB, int repeats, std::ostream &out,
+		const ChunkObserver &observer);
+
+}
+
+#endif /* CUDABACKEND_H_ */
