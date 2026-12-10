@@ -16,6 +16,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "OclEngine.hpp"
@@ -41,6 +42,7 @@ static const int WINDOW_H = 580;
 #define ID_LOG_EDIT       109
 #define ID_STATUS         110
 #define ID_RADIO_VULKAN   111
+#define ID_LAZY_CHECK    112
 
 // custom window messages
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
@@ -63,7 +65,7 @@ static const int WINDOW_H = 580;
 #define LOG_MIN_H   60
 /** smallest client area the layout supports (grid + log + status bar) */
 #define CLIENT_MIN_W 764
-#define CLIENT_MIN_H 454
+#define CLIENT_MIN_H 484
 
 // chunk block colors, defrag style
 #define COLOR_CHUNK_IDLE    RGB(130, 130, 130) /** disabled gray before the test */
@@ -87,6 +89,7 @@ static HWND g_radioVulkan = NULL;
 static HWND g_chunkCombo = NULL;
 static HWND g_runButton = NULL;
 static HWND g_logButton = NULL;
+static HWND g_lazyCheck = NULL;
 static HWND g_logEdit = NULL;
 static HWND g_status = NULL;
 static HFONT g_logFont = NULL;
@@ -168,7 +171,8 @@ static void layoutLog(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
 	const int statusH = 24;
-	int h = rc.bottom - LOG_TOP_Y - statusH - 4;
+	/** the lazy chunking checkbox row above the status bar */
+	int h = rc.bottom - LOG_TOP_Y - statusH - 30;
 	if (h < LOG_MIN_H)
 		h = LOG_MIN_H;
 	int w = rc.right - 24;
@@ -531,6 +535,8 @@ struct BenchJob {
 	BackendKind backend;
 	int chunkMB;
 	int repeats;
+	/** 1 = lazy chunking (sequential), >1 = one worker per chunk */
+	int parallel;
 };
 
 /**
@@ -589,21 +595,22 @@ static DWORD WINAPI benchThread(LPVOID param) {
 					os << "FAILED (no CUDA device found)" << std::endl;
 				else
 					result = cudaBackend::run(idx, job->chunkMB, job->repeats,
-							os, observer);
+							os, observer, job->parallel);
 			} else if (job->backend == BACKEND_ROCM) {
 				int idx = mapDeviceIndex(BACKEND_ROCM, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no ROCm device found)" << std::endl;
 				else
 					result = rocmBackend::run(idx, job->chunkMB, job->repeats,
-							os, observer);
+							os, observer, 0, job->parallel);
 			} else if (job->backend == BACKEND_VULKAN) {
 				int idx = mapDeviceIndex(BACKEND_VULKAN, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no Vulkan device found)" << std::endl;
 				else
 					result = vulkanBackend::run(idx, job->chunkMB,
-							job->repeats, os, observer);
+							job->repeats, os, observer, 0,
+							job->parallel);
 			} else {
 				OclEngine engine(job->platform, job->device, os);
 				engine.setChunkObserver(observer);
@@ -612,7 +619,7 @@ static DWORD WINAPI benchThread(LPVOID param) {
 						<< " GB global memory)" << std::endl;
 				engine.clinfo(os);
 				result = engine.RunBench1("membench_write", job->chunkMB,
-						job->repeats);
+						job->repeats, job->parallel);
 			}
 			PostMessageA(hwnd, WM_APP_DONE, result, 0);
 		} catch (const std::exception &e) {
@@ -709,6 +716,14 @@ static void startBenchmark() {
 	if (chunkMB <= 0)
 		chunkMB = CHUNK_SIZE_DEFAULT;
 
+	// lazy chunking checked (default) = the standard sequential
+	// behaviour, one chunk at a time; unchecked = parallel mode, one
+	// worker per CPU core writing one chunk each
+	bool lazy = SendMessageA(g_lazyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+	int parallel = lazy ? 1 : (int) std::thread::hardware_concurrency();
+	if (parallel < 1)
+		parallel = 1;
+
 	g_running = true;
 	g_stopRequested = false;
 	// the run button doubles as the Stop button while the test runs
@@ -728,7 +743,10 @@ static void startBenchmark() {
 	appendLog("Run: platform " + std::to_string(p) + ", device "
 			+ std::to_string(d) + ", backend " + backendName(backend)
 			+ ", chunk " + std::to_string(chunkMB) + " MB, repeats "
-			+ std::to_string(BENCH_REPEATS));
+			+ std::to_string(BENCH_REPEATS) + ", "
+			+ (lazy ? "lazy chunking"
+					: "parallel chunks (" + std::to_string(parallel)
+						+ " workers)"));
 
 	// reset the chunk map to "waiting" for the new run
 	rebuildGrid();
@@ -741,6 +759,7 @@ static void startBenchmark() {
 	job->backend = backend;
 	job->chunkMB = chunkMB;
 	job->repeats = BENCH_REPEATS;
+	job->parallel = parallel;
 	CreateThread(NULL, 0, benchThread, job, 0, NULL);
 }
 
@@ -827,6 +846,12 @@ static void createControls(HWND hwnd) {
 			54, 155, 28, hwnd, ID_LOG_BUTTON, uiFont);
 	EnableWindow(g_runButton, FALSE); // until platforms are enumerated
 
+	// --- lazy chunking checkbox, bottom row above the status bar
+	g_lazyCheck = makeControl("BUTTON",
+			"Lazy chunking (standard: one chunk at a time)",
+			BS_AUTOCHECKBOX, 12, 500, 460, 20, hwnd, ID_LAZY_CHECK, uiFont);
+	SendMessageA(g_lazyCheck, BM_SETCHECK, BST_CHECKED, 0);
+
 	// --- log window (hidden until toggled)
 	g_logEdit = makeControl("EDIT", "",
 			ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
@@ -861,13 +886,17 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		return 0;
 
 	case WM_SIZE: {
+		RECT rc;
+		GetClientRect(hwnd, &rc);
 		// keep the status bar glued to the bottom edge
 		if (g_status) {
-			RECT rc;
-			GetClientRect(hwnd, &rc);
 			int h = 24;
 			MoveWindow(g_status, 0, rc.bottom - h, rc.right, h, TRUE);
 		}
+		// the lazy chunking checkbox sits in the bottom row above the
+		// status bar
+		if (g_lazyCheck)
+			MoveWindow(g_lazyCheck, 12, rc.bottom - 24 - 26, 460, 20, TRUE);
 		// the console log stretches with the client area
 		layoutLog(hwnd);
 		return 0;

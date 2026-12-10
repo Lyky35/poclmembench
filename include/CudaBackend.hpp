@@ -33,11 +33,13 @@ std::vector<BackendDeviceInfo> enumerate();
  * @param repeats number of timed kernel launches per chunk
  * @param out progress output, same format as the console tool
  * @param observer optional per chunk callback for the GUI grid
+ * @param parallel 1 = sequential chunks, >1 = spread the chunks over
+ *        that many worker threads (one chunk per CPU core in the GUI)
  * @return 0 when all chunks passed, 1 when FAILED was reported,
  *         2 when the chunk observer requested a stop
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer);
+		const ChunkObserver &observer, int parallel = 1);
 
 }
 

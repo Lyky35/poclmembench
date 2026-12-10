@@ -19,6 +19,9 @@
 
 #ifdef POCLENGBENCH_ENABLE_ROCM
 
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <hip/hip_runtime.h>
 
 namespace {
@@ -80,7 +83,7 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks) {
+		const ChunkObserver &observer, int maxChunks, int parallel) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -135,146 +138,181 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::vector<unsigned int> reference((size_t) wordCount, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
 
-	// read back buffer, reused for every chunk
-	std::vector<unsigned char> readback((size_t) mSIZE, 0);
-
 	out << "Running Bench test on:" << prop.name << std::endl;
-
-	hipEvent_t evStart, evEnd;
-	hipEventCreate(&evStart);
-	hipEventCreate(&evEnd);
 
 	const unsigned grid =
 			(unsigned) ((vectorCount + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-	int nr = 0;
-	int memStart = 0;
-	size_t failedChunks = 0;
-	bool stopped = false;
-	for (size_t b = 0; b < buffers.size(); b++) {
-		int4 *dptr = (int4 *) buffers[b];
+	const size_t chunkCount = buffers.size();
+	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
+	// parallel > 1 spreads the chunks over one worker per CPU core
+	int workers = parallel <= 1 ? 1
+			: (int) std::min<size_t>((size_t) parallel, chunkCount);
+	if (workers > 1)
+		out << "Parallel chunk mode: " << workers
+				<< " workers (one chunk per CPU core)" << std::endl;
+	std::atomic<bool> stopped(false);
+	std::atomic<size_t> failedChunks(0);
+	std::atomic<size_t> chunksDone(0);
+	std::mutex outMutex;
 
-		if (observer) {
-			ChunkResult started;
-			started.index = nr;
-			started.startMB = memStart;
-			started.endMB = memStart + chunkMB;
-			started.phase = CHUNK_STARTED;
-			if (!observer(started)) { /** Stop button was pressed */
-				stopped = true;
-				break;
-			}
-		}
-		memStart += chunkMB;
+	auto runRange = [&](size_t begin, size_t end) {
+		// per worker stream: the launches and timing events of one
+		// worker stay on their own stream, so parallel workers do not
+		// serialise behind each other
+		hipStream_t stream = 0;
+		hipStreamCreate(&stream);
+		// per worker timing events and read back buffer
+		hipEvent_t evStart, evEnd;
+		hipEventCreate(&evStart);
+		hipEventCreate(&evEnd);
+		std::vector<unsigned char> readback((size_t) mSIZE, 0);
+		for (size_t b = begin; b < end && !stopped.load(); b++) {
+			const int nr = (int) b;
+			const int memStart = (int) (b * chunkMB);
+			int4 *dptr = (int4 *) buffers[b];
 
-		// warmup
-		hipError_t err = hipLaunchKernelGGL(membench_fill, dim3(grid),
-				dim3(BLOCK_SIZE), 0, 0, dptr, vectorCount);
-		if (err == hipSuccess)
-			err = hipDeviceSynchronize();
-
-		// timed runs
-		bool timingOk = (err == hipSuccess);
-		double totalMs = 0;
-		for (int i = 0; i < repeats && timingOk; i++) {
-			hipEventRecord(evStart, 0);
-			err = hipLaunchKernelGGL(membench_fill, dim3(grid), dim3(BLOCK_SIZE),
-					0, 0, dptr, vectorCount);
-			if (err != hipSuccess) {
-				timingOk = false;
-				break;
-			}
-			hipEventRecord(evEnd, 0);
-			if (hipEventSynchronize(evEnd) != hipSuccess) {
-				timingOk = false;
-				break;
-			}
-			float ms = 0;
-			hipEventElapsedTime(&ms, evStart, evEnd);
-			totalMs += ms;
-		}
-
-		// read the whole chunk back to the host
-		bool readOk = false;
-		if (timingOk) {
-			err = hipMemcpy(readback.data(), dptr, (size_t) mSIZE,
-					hipMemcpyDeviceToHost);
-			readOk = (err == hipSuccess);
-		}
-
-		// crc + artifact check of the read back content
-		uint32_t crc = 0;
-		size_t artifacts = 0;
-		size_t firstBadWord = 0;
-		if (readOk) {
-			crc = crc32::compute(readback.data(), (size_t) mSIZE);
-			const int *words = (const int *) readback.data();
-			for (int w = 0; w < wordCount; w++) {
-				if (words[w] != FILL_VALUE) {
-					if (artifacts == 0)
-						firstBadWord = w;
-					artifacts++;
+			if (observer) {
+				ChunkResult started;
+				started.index = nr;
+				started.startMB = memStart;
+				started.endMB = memStart + chunkMB;
+				started.phase = CHUNK_STARTED;
+				if (!observer(started)) { /** Stop button was pressed */
+					stopped = true;
+					break;
 				}
 			}
-		}
 
-		double avgMs = totalMs / repeats;
-		bool ok = timingOk && readOk && artifacts == 0 && crc == expectedCrc;
+			// warmup
+			hipError_t err = hipLaunchKernelGGL(membench_fill, dim3(grid),
+					dim3(BLOCK_SIZE), 0, stream, dptr, vectorCount);
+			if (err == hipSuccess)
+				err = hipDeviceSynchronize();
 
-		out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
-				<< (memStart - chunkMB) << "-" << std::setw(4) << memStart
-				<< ")MB";
-		out << " Speed: ";
-		if (timingOk && avgMs > 0)
-			out << std::fixed << std::setprecision(2) << mSIZE / avgMs
-					/ pow(2, 20) << " GByte/s ";
-		else
-			out << "n/a ";
-		out << "crc:" << toHex(crc) << " ";
-		if (!timingOk)
-			out << "error:hip " << (int) err << " ";
-		if (timingOk && !readOk)
-			out << "error:hipMemcpy failed ";
-		if (artifacts > 0)
-			out << "artifacts:" << artifacts << "(first@" << firstBadWord << ") ";
-		if (readOk && crc != expectedCrc)
-			out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
-		out << (ok ? "OK" : "FAILED") << std::endl;
+			// timed runs
+			bool timingOk = (err == hipSuccess);
+			double totalMs = 0;
+			for (int i = 0; i < repeats && timingOk; i++) {
+				hipEventRecord(evStart, stream);
+				err = hipLaunchKernelGGL(membench_fill, dim3(grid), dim3(BLOCK_SIZE),
+						0, stream, dptr, vectorCount);
+				if (err != hipSuccess) {
+					timingOk = false;
+					break;
+				}
+				hipEventRecord(evEnd, stream);
+				if (hipEventSynchronize(evEnd) != hipSuccess) {
+					timingOk = false;
+					break;
+				}
+				float ms = 0;
+				hipEventElapsedTime(&ms, evStart, evEnd);
+				totalMs += ms;
+			}
 
-		if (!ok)
-			failedChunks++;
+			// read the whole chunk back to the host
+			bool readOk = false;
+			if (timingOk) {
+				err = hipMemcpy(readback.data(), dptr, (size_t) mSIZE,
+						hipMemcpyDeviceToHost);
+				readOk = (err == hipSuccess);
+			}
 
-		if (observer) {
-			ChunkResult done;
-			done.phase = CHUNK_DONE;
-			done.index = nr;
-			done.startMB = memStart - chunkMB;
-			done.endMB = memStart;
-			done.speedGbs = (timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20)
-					: 0;
-			done.ok = ok;
-			done.crc = crc;
-			done.expectedCrc = expectedCrc;
-			done.artifacts = artifacts;
-			done.firstBadWord = firstBadWord;
+			// crc + artifact check of the read back content
+			uint32_t crc = 0;
+			size_t artifacts = 0;
+			size_t firstBadWord = 0;
+			if (readOk) {
+				crc = crc32::compute(readback.data(), (size_t) mSIZE);
+				const int *words = (const int *) readback.data();
+				for (int w = 0; w < wordCount; w++) {
+					if (words[w] != FILL_VALUE) {
+						if (artifacts == 0)
+							firstBadWord = w;
+						artifacts++;
+					}
+				}
+			}
+
+			double avgMs = totalMs / repeats;
+			bool ok = timingOk && readOk && artifacts == 0 && crc == expectedCrc;
+
+			{
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
+						<< memStart << "-" << (memStart + chunkMB)
+						<< ")MB";
+			out << " Speed: ";
+			if (timingOk && avgMs > 0)
+				out << std::fixed << std::setprecision(2) << mSIZE / avgMs
+						/ pow(2, 20) << " GByte/s ";
+			else
+				out << "n/a ";
+			out << "crc:" << toHex(crc) << " ";
 			if (!timingOk)
-				done.error = "hip error " + std::to_string((int) err);
-			else if (!readOk)
-				done.error = "hipMemcpy failed";
-			observer(done);
+				out << "error:hip " << (int) err << " ";
+			if (timingOk && !readOk)
+				out << "error:hipMemcpy failed ";
+			if (artifacts > 0)
+				out << "artifacts:" << artifacts << "(first@" << firstBadWord << ") ";
+			if (readOk && crc != expectedCrc)
+				out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+				out << (ok ? "OK" : "FAILED") << std::endl;
+			}
+
+			if (!ok)
+				failedChunks++;
+
+			if (observer) {
+				ChunkResult done;
+				done.phase = CHUNK_DONE;
+				done.index = nr;
+				done.startMB = memStart;
+				done.endMB = memStart + chunkMB;
+				done.speedGbs = (timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20)
+						: 0;
+				done.ok = ok;
+				done.crc = crc;
+				done.expectedCrc = expectedCrc;
+				done.artifacts = artifacts;
+				done.firstBadWord = firstBadWord;
+				if (!timingOk)
+					done.error = "hip error " + std::to_string((int) err);
+				else if (!readOk)
+					done.error = "hipMemcpy failed";
+				observer(done);
+			}
+
+			chunksDone++;
 		}
-		nr++;
+		hipEventDestroy(evStart);
+		hipEventDestroy(evEnd);
+		hipStreamDestroy(stream);
+	};
+
+	if (workers <= 1) {
+		runRange(0, chunkCount);
+	} else {
+		std::vector<std::thread> threads;
+		for (int t = 0; t < workers; t++) {
+			size_t begin = chunkCount * (size_t) t / (size_t) workers;
+			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
+			if (begin == end)
+				continue;
+			threads.push_back(std::thread(runRange, begin, end));
+		}
+		for (size_t t = 0; t < threads.size(); t++)
+			threads[t].join();
 	}
 
 	// cleanup
 	for (size_t b = 0; b < buffers.size(); b++)
 		hipFree(buffers[b]);
-	hipEventDestroy(evStart);
-	hipEventDestroy(evEnd);
 
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
-				<< std::endl;
+		out << "STOPPED (user requested stop) after " << chunksDone.load()
+				<< " chunk(s)" << std::endl;
 		return 2;
 	}
 
@@ -307,12 +345,13 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks) {
+		const ChunkObserver &observer, int maxChunks, int parallel) {
 	(void) device;
 	(void) chunkMB;
 	(void) repeats;
 	(void) observer;
 	(void) maxChunks;
+	(void) parallel;
 	out << "FAILED (ROCm backend is not included in this build,"
 			" configure with -DPOCLENGBENCH_ENABLE_ROCM=ON and the HIP SDK)"
 			<< std::endl;

@@ -18,13 +18,16 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -287,17 +290,13 @@ struct VulkanSession {
 	VkInstance instance = VK_NULL_HANDLE;
 	VkPhysicalDevice physical = VK_NULL_HANDLE;
 	VkDevice device = VK_NULL_HANDLE;
-	VkQueue queue = VK_NULL_HANDLE;
 	uint32_t queueFamily = 0;
 	VkCommandPool commandPool = VK_NULL_HANDLE;
-	VkCommandBuffer command = VK_NULL_HANDLE;
 	VkShaderModule shader = VK_NULL_HANDLE;
 	VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
 	VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-	VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-	VkFence fence = VK_NULL_HANDLE;
 	VkQueryPool queryPool = VK_NULL_HANDLE; /** NULL when no timestamp support */
 	std::vector<VkBuffer> buffers;
 	std::vector<VkDeviceMemory> bufferMemories;
@@ -305,18 +304,17 @@ struct VulkanSession {
 	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
 
 	void release() {
-		for (size_t i = 0; i < buffers.size(); i++) {
-			g_vk.vkDestroyBuffer(device, buffers[i], NULL);
-			g_vk.vkFreeMemory(device, bufferMemories[i], NULL);
-		}
+		for (size_t i = 0; i < buffers.size(); i++)
+			if (buffers[i] != VK_NULL_HANDLE) {
+				g_vk.vkDestroyBuffer(device, buffers[i], NULL);
+				g_vk.vkFreeMemory(device, bufferMemories[i], NULL);
+			}
 		if (staging != VK_NULL_HANDLE) {
 			g_vk.vkDestroyBuffer(device, staging, NULL);
 			g_vk.vkFreeMemory(device, stagingMemory, NULL);
 		}
 		if (queryPool != VK_NULL_HANDLE)
 			g_vk.vkDestroyQueryPool(device, queryPool, NULL);
-		if (fence != VK_NULL_HANDLE)
-			g_vk.vkDestroyFence(device, fence, NULL);
 		/** descriptor sets belong to the pool, only the pool is destroyed */
 		if (descriptorPool != VK_NULL_HANDLE)
 			g_vk.vkDestroyDescriptorPool(device, descriptorPool, NULL);
@@ -400,7 +398,7 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks) {
+		const ChunkObserver &observer, int maxChunks, int parallel) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -476,12 +474,37 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	}
 	s.queueFamily = (uint32_t) family;
 
+	// ------------------------------------------------- chunk geometry
+	// The chunk buffers are allocated lazily, right before each chunk
+	// is benchmarked (see the chunk loop below), so the device memory
+	// grows chunk by chunk with the progress instead of being committed
+	// all at once up front.
+	const unsigned long long chunkBytes =
+			(unsigned long long) chunkMB * 1024ull * 1024ull;
+	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
+	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
+		chunkLimit = (unsigned long long) maxChunks;
+	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
+	// parallel > 1 spreads the chunks over one worker per CPU core
+	int workers = parallel <= 1 ? 1
+			: (int) std::min<unsigned long long>(
+					(unsigned long long) parallel, chunkLimit);
+	if (workers < 1)
+		workers = 1;
+
+	// ask the family for as many queues as there are workers (capped by
+	// what it exposes): with a multi queue family the parallel workers
+	// submit on separate hardware queues, with a single queue family
+	// they all share queue 0 (the submits are serialised then)
+	uint32_t queueWant = (uint32_t) std::min<unsigned int>(
+			(unsigned int) workers, families[(uint32_t) family].queueCount);
+
 	float priority = 0;
 	VkDeviceQueueCreateInfo qc;
 	memset(&qc, 0, sizeof(qc));
 	qc.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
 	qc.queueFamilyIndex = s.queueFamily;
-	qc.queueCount = 1;
+	qc.queueCount = queueWant;
 	qc.pQueuePriorities = &priority;
 	VkDeviceCreateInfo dc;
 	memset(&dc, 0, sizeof(dc));
@@ -494,7 +517,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		s.release();
 		return 1;
 	}
-	g_vk.vkGetDeviceQueue(s.device, s.queueFamily, 0, &s.queue);
+	std::vector<VkQueue> workerQueues(queueWant);
+	for (uint32_t q = 0; q < queueWant; q++)
+		g_vk.vkGetDeviceQueue(s.device, s.queueFamily, q, &workerQueues[q]);
 
 	// ------------------------------------------------- kernel + pipeline objects
 	VkShaderModuleCreateInfo sm;
@@ -557,7 +582,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	VkDescriptorPoolCreateInfo dpc;
 	memset(&dpc, 0, sizeof(dpc));
 	dpc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	dpc.maxSets = 1;
+	dpc.maxSets = (uint32_t) workers;
 	dpc.poolSizeCount = 1;
 	dpc.pPoolSizes = &poolSize;
 	r = g_vk.vkCreateDescriptorPool(s.device, &dpc, NULL, &s.descriptorPool);
@@ -568,13 +593,17 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 
+	std::vector<VkDescriptorSet> descriptorSets(workers);
+	std::vector<VkDescriptorSetLayout> setLayouts(workers,
+			s.descriptorSetLayout);
 	VkDescriptorSetAllocateInfo dsai;
 	memset(&dsai, 0, sizeof(dsai));
 	dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	dsai.descriptorPool = s.descriptorPool;
-	dsai.descriptorSetCount = 1;
-	dsai.pSetLayouts = &s.descriptorSetLayout;
-	r = g_vk.vkAllocateDescriptorSets(s.device, &dsai, &s.descriptorSet);
+	dsai.descriptorSetCount = (uint32_t) workers;
+	dsai.pSetLayouts = setLayouts.data();
+	r = g_vk.vkAllocateDescriptorSets(s.device, &dsai,
+			descriptorSets.data());
 	if (r != VK_SUCCESS) {
 		out << "FAILED (vkAllocateDescriptorSets, vk result " << r << ")"
 				<< std::endl;
@@ -607,34 +636,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	VkCommandPoolCreateInfo cpc;
 	memset(&cpc, 0, sizeof(cpc));
 	cpc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	cpc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	cpc.queueFamilyIndex = s.queueFamily;
 	r = g_vk.vkCreateCommandPool(s.device, &cpc, NULL, &s.commandPool);
 	if (r != VK_SUCCESS) {
 		out << "FAILED (vkCreateCommandPool, vk result " << r << ")" << std::endl;
-		s.release();
-		return 1;
-	}
-
-	VkCommandBufferAllocateInfo cabi;
-	memset(&cabi, 0, sizeof(cabi));
-	cabi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	cabi.commandPool = s.commandPool;
-	cabi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cabi.commandBufferCount = 1;
-	r = g_vk.vkAllocateCommandBuffers(s.device, &cabi, &s.command);
-	if (r != VK_SUCCESS) {
-		out << "FAILED (vkAllocateCommandBuffers, vk result " << r << ")"
-				<< std::endl;
-		s.release();
-		return 1;
-	}
-
-	VkFenceCreateInfo fc;
-	memset(&fc, 0, sizeof(fc));
-	fc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	r = g_vk.vkCreateFence(s.device, &fc, NULL, &s.fence);
-	if (r != VK_SUCCESS) {
-		out << "FAILED (vkCreateFence, vk result " << r << ")" << std::endl;
 		s.release();
 		return 1;
 	}
@@ -645,22 +651,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		memset(&qpc, 0, sizeof(qpc));
 		qpc.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
 		qpc.queryType = VK_QUERY_TYPE_TIMESTAMP;
-		qpc.queryCount = 2;
+		qpc.queryCount = 2u * (uint32_t) workers;
 		if (g_vk.vkCreateQueryPool(s.device, &qpc, NULL, &s.queryPool)
 				!= VK_SUCCESS)
 			s.queryPool = VK_NULL_HANDLE; /** fall back to the host clock */
 	}
-
-	// ------------------------------------------------- chunk geometry
-	// The chunk buffers are allocated lazily, right before each chunk is
-	// benchmarked (see the chunk loop below), so the device memory grows
-	// chunk by chunk with the progress instead of being committed all at
-	// once up front.
-	const unsigned long long chunkBytes =
-			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
-	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
-		chunkLimit = (unsigned long long) maxChunks;
 
 	// ------------------------------------------------- host visible staging
 	{
@@ -730,7 +725,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	if (workGroups == 0)
 		workGroups = 1;
 
-	size_t currentBuffer = 0; /** chunk the record lambda copies from */
+	/**
+	 * Per worker GPU context: own command buffer, fence, descriptor set
+	 * and timestamp queries; the queue is taken from workerQueues.
+	 */
+	struct WorkerCtx {
+		VkQueue queue;
+		VkCommandBuffer cb;
+		VkFence fence;
+		VkDescriptorSet set;
+		uint32_t qBase; /** first timestamp query of this worker */
+		size_t curBuf;  /** chunk the record lambda copies from */
+	};
 
 	/**
 	 * Record one dispatch (+ optional timestamp queries + readback copy).
@@ -738,34 +744,34 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	 * chunk after the timed runs, like the OpenCL engine - so the timed
 	 * passes measure the fill alone and the PCIe traffic stays at 1x.
 	 */
-	auto record = [&](bool timed, bool copy) -> VkResult {
-		VkResult rr = g_vk.vkResetCommandBuffer(s.command, 0);
+	auto record = [&](WorkerCtx &w, bool timed, bool copy) -> VkResult {
+		VkResult rr = g_vk.vkResetCommandBuffer(w.cb, 0);
 		if (rr != VK_SUCCESS)
 			return rr;
 		VkCommandBufferBeginInfo bi;
 		memset(&bi, 0, sizeof(bi));
 		bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		rr = g_vk.vkBeginCommandBuffer(s.command, &bi);
+		rr = g_vk.vkBeginCommandBuffer(w.cb, &bi);
 		if (rr != VK_SUCCESS)
 			return rr;
 		if (timed && s.queryPool != VK_NULL_HANDLE) {
-			g_vk.vkCmdResetQueryPool(s.command, s.queryPool, 0, 2);
-			g_vk.vkCmdWriteTimestamp(s.command,
-					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool, 0);
+			g_vk.vkCmdResetQueryPool(w.cb, s.queryPool, w.qBase, 2);
+			g_vk.vkCmdWriteTimestamp(w.cb,
+					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool, w.qBase);
 		}
-		g_vk.vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE,
+		g_vk.vkCmdBindPipeline(w.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
 				s.pipeline);
-		g_vk.vkCmdBindDescriptorSets(s.command,
-				VK_PIPELINE_BIND_POINT_COMPUTE, s.pipelineLayout, 0, 1,
-				&s.descriptorSet, 0, NULL);
-		g_vk.vkCmdPushConstants(s.command, s.pipelineLayout,
+		g_vk.vkCmdBindDescriptorSets(w.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+				s.pipelineLayout, 0, 1, &w.set, 0, NULL);
+		g_vk.vkCmdPushConstants(w.cb, s.pipelineLayout,
 				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
 				&vectorCount);
-		g_vk.vkCmdDispatch(s.command, workGroups, 1, 1);
+		g_vk.vkCmdDispatch(w.cb, workGroups, 1, 1);
 		if (timed && s.queryPool != VK_NULL_HANDLE)
-			g_vk.vkCmdWriteTimestamp(s.command,
-					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool, 1);
+			g_vk.vkCmdWriteTimestamp(w.cb,
+					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queryPool,
+					w.qBase + 1);
 		if (copy) {
 			/** the readback copy reads what the dispatch wrote: barrier */
 			VkBufferMemoryBarrier barrier;
@@ -775,10 +781,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 			barrier.srcQueueFamilyIndex = s.queueFamily;
 			barrier.dstQueueFamilyIndex = s.queueFamily;
-			barrier.buffer = s.buffers[currentBuffer];
+			barrier.buffer = s.buffers[w.curBuf];
 			barrier.offset = 0;
 			barrier.size = chunkBytes;
-			g_vk.vkCmdPipelineBarrier(s.command,
+			g_vk.vkCmdPipelineBarrier(w.cb,
 					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier,
 					0, NULL);
@@ -787,264 +793,344 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			region.srcOffset = 0;
 			region.dstOffset = 0;
 			region.size = chunkBytes;
-			g_vk.vkCmdCopyBuffer(s.command, s.buffers[currentBuffer],
-					s.staging, 1, &region);
+			g_vk.vkCmdCopyBuffer(w.cb, s.buffers[w.curBuf], s.staging, 1,
+					&region);
 		}
-		return g_vk.vkEndCommandBuffer(s.command);
+		return g_vk.vkEndCommandBuffer(w.cb);
 	};
 
-	/** submit the recorded command buffer and wait for it */
-	auto submitAndWait = [&]() -> VkResult {
-		g_vk.vkResetFences(s.device, 1, &s.fence);
+	/**
+	 * Submit the recorded command buffer and wait for it. The submit
+	 * itself is serialised (Vulkan requires external synchronisation of
+	 * queues); with a multi queue family the workers submit on separate
+	 * queues, so the GPU work still overlaps.
+	 */
+	std::mutex submitMutex;
+	auto submitAndWait = [&](WorkerCtx &w) -> VkResult {
+		g_vk.vkResetFences(s.device, 1, &w.fence);
 		VkSubmitInfo si;
 		memset(&si, 0, sizeof(si));
 		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		si.commandBufferCount = 1;
-		si.pCommandBuffers = &s.command;
-		VkResult rr = g_vk.vkQueueSubmit(s.queue, 1, &si, s.fence);
+		si.pCommandBuffers = &w.cb;
+		VkResult rr;
+		{
+			std::lock_guard<std::mutex> lk(submitMutex);
+			rr = g_vk.vkQueueSubmit(w.queue, 1, &si, w.fence);
+		}
 		if (rr != VK_SUCCESS)
 			return rr;
-		return g_vk.vkWaitForFences(s.device, 1, &s.fence, VK_TRUE,
+		return g_vk.vkWaitForFences(s.device, 1, &w.fence, VK_TRUE,
 				~0ull); /** wait forever */
 	};
 
-	int nr = 0;
-	int memStart = 0;
-	size_t failedChunks = 0;
-	bool stopped = false;
-	for (unsigned long long b = 0; b < chunkLimit; b++) {
-		if (observer) {
-			ChunkResult started;
-			started.index = nr;
-			started.startMB = memStart;
-			started.endMB = memStart + chunkMB;
-			started.phase = CHUNK_STARTED;
-			if (!observer(started)) { /** Stop button was pressed */
-				stopped = true;
-				break;
-			}
-		}
-		memStart += chunkMB;
+	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
+	// parallel > 1 spreads the chunks over one worker per CPU core
+	if (workers > 1)
+		out << "Parallel chunk mode: " << workers
+				<< " workers (one chunk per CPU core)" << std::endl;
+	std::atomic<bool> stopped(false);
+	std::atomic<size_t> failedChunks(0);
+	std::atomic<size_t> chunksDone(0);
+	std::atomic<size_t> allocatedChunks(0);
+	std::mutex outMutex;
+	std::mutex readbackMutex; /** serialises the shared staging readback */
+	const size_t chunkCount = (size_t) chunkLimit;
+	// one slot per chunk up front: every worker fills its own slots, so
+	// the vector never reallocates while the workers run
+	s.buffers.assign(chunkCount, VK_NULL_HANDLE);
+	s.bufferMemories.assign(chunkCount, VK_NULL_HANDLE);
 
-		// allocate this chunk now, so the device memory grows chunk by
-		// chunk with the benchmark progress
-		VkBufferCreateInfo bc;
-		memset(&bc, 0, sizeof(bc));
-		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bc.size = chunkBytes;
-		bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-				| VK_BUFFER_USAGE_TRANSFER_DST_BIT
-				| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		VkBuffer buffer = VK_NULL_HANDLE;
-		VkDeviceMemory memory = VK_NULL_HANDLE;
-		VkResult aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
-		if (aerr == VK_SUCCESS) {
-			VkMemoryRequirements req;
-			memset(&req, 0, sizeof(req));
-			g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
-			/** prefer a device local (VRAM) memory type */
-			uint32_t typeIndex = (uint32_t) -1;
-			for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
-				if (!(req.memoryTypeBits & (1u << t)))
-					continue;
-				if (memProps.memoryTypes[t].propertyFlags
-						& VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-					typeIndex = t;
-			}
-			if (typeIndex == (uint32_t) -1) /** nothing device local, take any */
-				for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
-					if (req.memoryTypeBits & (1u << t))
-						typeIndex = t;
-			VkMemoryAllocateInfo mi;
-			memset(&mi, 0, sizeof(mi));
-			mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-			mi.allocationSize = req.size;
-			mi.memoryTypeIndex = typeIndex;
-			aerr = g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory);
-			if (aerr == VK_SUCCESS)
-				aerr = g_vk.vkBindBufferMemory(s.device, buffer, memory, 0);
-		}
-		if (aerr != VK_SUCCESS) {
-			/** device memory used up (or the allocation failed): report
-			 * this chunk as failed and stop, like the allocation loops of
-			 * the other backends */
-			out << "Problem !!! allocation failed after " << s.buffers.size()
-					<< " chunk(s)" << std::endl;
-			if (memory != VK_NULL_HANDLE)
-				g_vk.vkFreeMemory(s.device, memory, NULL);
-			if (buffer != VK_NULL_HANDLE)
-				g_vk.vkDestroyBuffer(s.device, buffer, NULL);
-			if (observer) {
-				ChunkResult done;
-				done.phase = CHUNK_DONE;
-				done.index = nr;
-				done.startMB = memStart - chunkMB;
-				done.endMB = memStart;
-				done.ok = false;
-				done.error = "allocation failed";
-				observer(done);
-			}
+	auto runRange = [&](size_t begin, size_t end, int t) {
+		WorkerCtx w;
+		w.queue = workerQueues[t % workerQueues.size()];
+		w.set = descriptorSets[t];
+		w.qBase = 2u * (uint32_t) t;
+		w.curBuf = 0;
+		VkCommandBufferAllocateInfo cabi;
+		memset(&cabi, 0, sizeof(cabi));
+		cabi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		cabi.commandPool = s.commandPool;
+		cabi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cabi.commandBufferCount = 1;
+		if (g_vk.vkAllocateCommandBuffers(s.device, &cabi, &w.cb)
+				!= VK_SUCCESS) {
 			failedChunks++;
-			break;
+			std::lock_guard<std::mutex> lk(outMutex);
+			out << "FAILED (command buffer allocation)" << std::endl;
+			return;
 		}
-		s.buffers.push_back(buffer);
-		s.bufferMemories.push_back(memory);
-		currentBuffer = b;
-
-		// point the descriptor set at this chunk
-		VkDescriptorBufferInfo dbi;
-		memset(&dbi, 0, sizeof(dbi));
-		dbi.buffer = s.buffers[b];
-		dbi.offset = 0;
-		dbi.range = chunkBytes;
-		VkWriteDescriptorSet w;
-		memset(&w, 0, sizeof(w));
-		w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		w.dstSet = s.descriptorSet;
-		w.dstBinding = 0;
-		w.descriptorCount = 1;
-		w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		w.pBufferInfo = &dbi;
-		g_vk.vkUpdateDescriptorSets(s.device, 1, &w, 0, NULL);
-
-		// warmup
-		VkResult err = record(false, false);
-		if (err == VK_SUCCESS)
-			err = submitAndWait();
-
-		// timed runs (fill only, no readback copy in the timed passes)
-		bool timingOk = (err == VK_SUCCESS);
-		double totalMs = 0;
-		for (int i = 0; i < repeats && timingOk; i++) {
-			err = record(true, false);
-			if (err != VK_SUCCESS) {
-				timingOk = false;
+		VkFenceCreateInfo fc;
+		memset(&fc, 0, sizeof(fc));
+		fc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		if (g_vk.vkCreateFence(s.device, &fc, NULL, &w.fence) != VK_SUCCESS) {
+			failedChunks++;
+			std::lock_guard<std::mutex> lk(outMutex);
+			out << "FAILED (fence creation)" << std::endl;
+			return;
+		}
+		for (size_t b = begin; b < end && !stopped.load(); b++) {
+			const int nr = (int) b;
+			const int memStart = (int) (b * (unsigned long long) chunkMB);
+			if (observer) {
+				ChunkResult started;
+				started.index = nr;
+				started.startMB = memStart;
+				started.endMB = memStart + chunkMB;
+				started.phase = CHUNK_STARTED;
+				if (!observer(started)) { /** Stop button was pressed */
+					stopped = true;
+					break;
+				}
+			}
+			// allocate this chunk now, so the device memory grows chunk by
+			// chunk with the benchmark progress
+			VkBufferCreateInfo bc;
+			memset(&bc, 0, sizeof(bc));
+			bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+			bc.size = chunkBytes;
+			bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+					| VK_BUFFER_USAGE_TRANSFER_DST_BIT
+					| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+			bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			VkBuffer buffer = VK_NULL_HANDLE;
+			VkDeviceMemory memory = VK_NULL_HANDLE;
+			VkResult aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
+			if (aerr == VK_SUCCESS) {
+				VkMemoryRequirements req;
+				memset(&req, 0, sizeof(req));
+				g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
+				/** prefer a device local (VRAM) memory type */
+				uint32_t typeIndex = (uint32_t) -1;
+				for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++) {
+					if (!(req.memoryTypeBits & (1u << t)))
+						continue;
+					if (memProps.memoryTypes[t].propertyFlags
+							& VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+						typeIndex = t;
+				}
+				if (typeIndex == (uint32_t) -1) /** nothing device local, take any */
+					for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
+						if (req.memoryTypeBits & (1u << t))
+							typeIndex = t;
+				VkMemoryAllocateInfo mi;
+				memset(&mi, 0, sizeof(mi));
+				mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+				mi.allocationSize = req.size;
+				mi.memoryTypeIndex = typeIndex;
+				aerr = g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory);
+				if (aerr == VK_SUCCESS)
+					aerr = g_vk.vkBindBufferMemory(s.device, buffer, memory, 0);
+			}
+			if (aerr != VK_SUCCESS) {
+				/** device memory used up (or the allocation failed): report
+				 * this chunk as failed and stop, like the allocation loops of
+				 * the other backends */
+				{
+					std::lock_guard<std::mutex> lk(outMutex);
+					out << "Problem !!! allocation failed after "
+							<< allocatedChunks.load() << " chunk(s)" << std::endl;
+				}
+				if (memory != VK_NULL_HANDLE)
+					g_vk.vkFreeMemory(s.device, memory, NULL);
+				if (buffer != VK_NULL_HANDLE)
+					g_vk.vkDestroyBuffer(s.device, buffer, NULL);
+				if (observer) {
+					ChunkResult done;
+					done.phase = CHUNK_DONE;
+					done.index = nr;
+					done.startMB = memStart;
+					done.endMB = memStart + chunkMB;
+					done.ok = false;
+					done.error = "allocation failed";
+					observer(done);
+				}
+				failedChunks++;
 				break;
 			}
-			auto t0 = std::chrono::steady_clock::now();
-			err = submitAndWait();
-			auto t1 = std::chrono::steady_clock::now();
-			if (err != VK_SUCCESS) {
-				timingOk = false;
-				break;
-			}
-			if (s.queryPool != VK_NULL_HANDLE) {
-				uint64_t ts[2] = { 0, 0 };
-				err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool, 0, 2,
-						sizeof(ts), ts, sizeof(ts[0]),
-						VK_QUERY_RESULT_64_BIT);
+			s.buffers[b] = buffer;
+			s.bufferMemories[b] = memory;
+			allocatedChunks++;
+			w.curBuf = b;
+
+			// point the descriptor set at this chunk
+			VkDescriptorBufferInfo dbi;
+			memset(&dbi, 0, sizeof(dbi));
+			dbi.buffer = s.buffers[b];
+			dbi.offset = 0;
+			dbi.range = chunkBytes;
+			VkWriteDescriptorSet wds;
+			memset(&wds, 0, sizeof(wds));
+			wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wds.dstSet = w.set;
+			wds.dstBinding = 0;
+			wds.descriptorCount = 1;
+			wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			wds.pBufferInfo = &dbi;
+			g_vk.vkUpdateDescriptorSets(s.device, 1, &wds, 0, NULL);
+
+			// warmup
+			VkResult err = record(w, false, false);
+			if (err == VK_SUCCESS)
+				err = submitAndWait(w);
+
+			// timed runs (fill only, no readback copy in the timed passes)
+			bool timingOk = (err == VK_SUCCESS);
+			double totalMs = 0;
+			for (int i = 0; i < repeats && timingOk; i++) {
+				err = record(w, true, false);
 				if (err != VK_SUCCESS) {
 					timingOk = false;
 					break;
 				}
-				totalMs += (double) (ts[1] - ts[0])
-						* (double) props.limits.timestampPeriod / 1e6;
-			} else {
-				totalMs += std::chrono::duration<double, std::milli> (t1 - t0)
-						.count();
+				auto t0 = std::chrono::steady_clock::now();
+				err = submitAndWait(w);
+				auto t1 = std::chrono::steady_clock::now();
+				if (err != VK_SUCCESS) {
+					timingOk = false;
+					break;
+				}
+				if (s.queryPool != VK_NULL_HANDLE) {
+					uint64_t ts[2] = { 0, 0 };
+					err = g_vk.vkGetQueryPoolResults(s.device, s.queryPool, w.qBase, 2,
+							sizeof(ts), ts, sizeof(ts[0]),
+							VK_QUERY_RESULT_64_BIT);
+					if (err != VK_SUCCESS) {
+						timingOk = false;
+						break;
+					}
+					totalMs += (double) (ts[1] - ts[0])
+							* (double) props.limits.timestampPeriod / 1e6;
+				} else {
+					totalMs += std::chrono::duration<double, std::milli> (t1 - t0)
+							.count();
+				}
 			}
-		}
 
-		// one readback copy per chunk (not per repeat), like the OpenCL
-		// engine, then read the staged chunk back to the host
-		bool readOk = false;
-		uint32_t crc = 0;
-		size_t artifacts = 0;
-		size_t firstBadWord = 0;
-		if (timingOk) {
-			err = record(false, true);
-			if (err == VK_SUCCESS)
-				err = submitAndWait();
-		}
-		if (timingOk && err == VK_SUCCESS) {
-			void *mapped = NULL;
-			err = g_vk.vkMapMemory(s.device, s.stagingMemory, 0, chunkBytes,
-					0, &mapped);
-			readOk = (err == VK_SUCCESS && mapped != NULL);
-			if (readOk) {
-				crc = crc32::compute(mapped, (size_t) mSIZE);
-				const unsigned int *words = (const unsigned int *) mapped;
-				for (int word = 0; word < mCOUNT; word++) {
-					if (words[word] != FILL_VALUE) {
-						if (artifacts == 0)
-							firstBadWord = word;
-						artifacts++;
+			// one readback copy per chunk (not per repeat), like the OpenCL
+			// engine, then read the staged chunk back to the host
+			bool readOk = false;
+			uint32_t crc = 0;
+			size_t artifacts = 0;
+			size_t firstBadWord = 0;
+			if (timingOk) {
+				/** shared staging buffer: the whole readback (copy, wait, map,
+				 * check) is serialised across the workers */
+				std::lock_guard<std::mutex> rbLk(readbackMutex);
+				err = record(w, false, true);
+				if (err == VK_SUCCESS)
+					err = submitAndWait(w);
+				if (err == VK_SUCCESS) {
+					void *mapped = NULL;
+					err = g_vk.vkMapMemory(s.device, s.stagingMemory, 0,
+							chunkBytes, 0, &mapped);
+					readOk = (err == VK_SUCCESS && mapped != NULL);
+					if (readOk) {
+						crc = crc32::compute(mapped, (size_t) mSIZE);
+						const unsigned int *words =
+								(const unsigned int *) mapped;
+						for (int word = 0; word < mCOUNT; word++) {
+							if (words[word] != FILL_VALUE) {
+								if (artifacts == 0)
+									firstBadWord = word;
+								artifacts++;
+							}
+						}
+						g_vk.vkUnmapMemory(s.device, s.stagingMemory);
 					}
 				}
-				g_vk.vkUnmapMemory(s.device, s.stagingMemory);
 			}
+
+			double avgMs = totalMs / repeats;
+			bool ok = timingOk && readOk && artifacts == 0
+					&& crc == expectedCrc;
+
+			{
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
+						<< memStart << "-" << std::setw(4)
+						<< (memStart + chunkMB) << ")MB";
+				out << " Speed: ";
+				if (timingOk && avgMs > 0)
+					out << std::fixed << std::setprecision(2)
+							<< mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+				else
+					out << "n/a ";
+				out << "crc:" << toHex(crc) << " ";
+				if (!timingOk)
+					out << "error:vk result " << err << " ";
+				else if (!readOk)
+					out << "error:readback failed ";
+				if (artifacts > 0)
+					out << "artifacts:" << artifacts << "(first@"
+							<< firstBadWord << ") ";
+				if (readOk && crc != expectedCrc)
+					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+							<< ") ";
+				out << (ok ? "OK" : "FAILED") << std::endl;
+			}
+
+			if (!ok)
+				failedChunks++;
+
+			if (observer) {
+				ChunkResult done;
+				done.phase = CHUNK_DONE;
+				done.index = nr;
+				done.startMB = memStart;
+				done.endMB = memStart + chunkMB;
+				done.speedGbs = (timingOk && avgMs > 0)
+						? mSIZE / avgMs / pow(2, 20) : 0;
+				done.ok = ok;
+				done.crc = crc;
+				done.expectedCrc = expectedCrc;
+				done.artifacts = artifacts;
+				done.firstBadWord = firstBadWord;
+				if (!timingOk)
+					done.error = "vk result " + std::to_string(err);
+				else if (!readOk)
+					done.error = "vkMapMemory failed";
+				observer(done);
+			}
+			chunksDone++;
 		}
+		g_vk.vkDestroyFence(s.device, w.fence, NULL);
+	};
 
-		double avgMs = totalMs / repeats;
-		bool ok = timingOk && readOk && artifacts == 0
-				&& crc == expectedCrc;
-
-		out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
-				<< (memStart - chunkMB) << "-" << std::setw(4) << memStart
-				<< ")MB";
-		out << " Speed: ";
-		if (timingOk && avgMs > 0)
-			out << std::fixed << std::setprecision(2) << mSIZE / avgMs
-					/ pow(2, 20) << " GByte/s ";
-		else
-			out << "n/a ";
-		out << "crc:" << toHex(crc) << " ";
-		if (!timingOk)
-			out << "error:vk result " << err << " ";
-		else if (!readOk)
-			out << "error:readback failed ";
-		if (artifacts > 0)
-			out << "artifacts:" << artifacts << "(first@" << firstBadWord
-				<< ") ";
-		if (readOk && crc != expectedCrc)
-			out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
-		out << (ok ? "OK" : "FAILED") << std::endl;
-
-		if (!ok)
-			failedChunks++;
-
-		if (observer) {
-			ChunkResult done;
-			done.phase = CHUNK_DONE;
-			done.index = nr;
-			done.startMB = memStart - chunkMB;
-			done.endMB = memStart;
-			done.speedGbs = (timingOk && avgMs > 0)
-					? mSIZE / avgMs / pow(2, 20) : 0;
-			done.ok = ok;
-			done.crc = crc;
-			done.expectedCrc = expectedCrc;
-			done.artifacts = artifacts;
-			done.firstBadWord = firstBadWord;
-			if (!timingOk)
-				done.error = "vk result " + std::to_string(err);
-			else if (!readOk)
-				done.error = "vkMapMemory failed";
-			observer(done);
+	if (workers <= 1) {
+		runRange(0, chunkCount, 0);
+	} else {
+		std::vector<std::thread> threads;
+		for (int t = 0; t < workers; t++) {
+			size_t begin = chunkCount * (size_t) t / (size_t) workers;
+			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
+			if (begin == end)
+				continue;
+			threads.push_back(std::thread(runRange, begin, end, t));
 		}
-		nr++;
+		for (size_t t = 0; t < threads.size(); t++)
+			threads[t].join();
 	}
 
-	out << "allocated " << s.buffers.size() * chunkBytes << " bytes "
-			<< std::fixed << std::setprecision(2)
-			<< (double) (s.buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
-					1024.0) << " GB" << std::endl;
+	out << "allocated " << allocatedChunks.load() * chunkBytes << " bytes "
+			<< std::fixed << std::setprecision(2) << (double)
+				(allocatedChunks.load() * chunkBytes)
+				/ (1024.0 * 1024.0 * 1024.0) << " GB" << std::endl;
 
 	s.release();
 
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
-				<< std::endl;
+		out << "STOPPED (user requested stop) after " << chunksDone.load()
+				<< " chunk(s)" << std::endl;
 		return 2;
 	}
 
 	if (failedChunks == 0) {
-		out << "RESULT: OK (" << s.buffers.size() << " chunks verified, crc:"
+		out << "RESULT: OK (" << allocatedChunks.load() << " chunks verified, crc:"
 				<< toHex(expectedCrc) << ")" << std::endl;
 		return 0;
 	}
-	out << "RESULT: FAILED (" << failedChunks << "/" << s.buffers.size()
+	out << "RESULT: FAILED (" << failedChunks.load() << "/" << allocatedChunks.load()
 			<< " chunks with crc/error/artifact problems)" << std::endl;
 	return 1;
 }

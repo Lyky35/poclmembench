@@ -131,10 +131,13 @@ public:
 	 * @param function kernel to run
 	 * @param size chunk size in MB
 	 * @param repeats number of timed kernel runs per chunk
+	 * @param parallel 1 = sequential chunks, >1 = spread the chunks over
+	 *        that many worker threads (one chunk per CPU core in the GUI)
 	 * @return 0 when all chunks passed, 1 when FAILED was reported,
 	 *         2 when the chunk observer requested a stop
 	 */
-	int RunBench1(const std::string &function, const int size, const int repeats);
+	int RunBench1(const std::string &function, const int size, const int repeats,
+		const int parallel = 1);
 
 	/**
 	 * @return true when the last run finished without crc/error/artifact failures

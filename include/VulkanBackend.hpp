@@ -38,11 +38,13 @@ std::vector<BackendDeviceInfo> enumerate();
  * @param maxChunks stop after this many chunks, 0 = use all device memory
  *        (the automated test passes a small value, software devices report
  *        the whole system RAM as device local memory)
+ * @param parallel 1 = sequential chunks, >1 = spread the chunks over
+ *        that many worker threads (one chunk per CPU core in the GUI)
  * @return 0 when all chunks passed, 1 when FAILED was reported,
  *         2 when the chunk observer requested a stop
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks = 0);
+		const ChunkObserver &observer, int maxChunks = 0, int parallel = 1);
 
 }
 

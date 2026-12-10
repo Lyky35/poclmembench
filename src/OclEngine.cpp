@@ -1,4 +1,8 @@
+#include <algorithm>
+#include <atomic>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <iomanip>
 #include <fstream>
 #include <stdexcept>
@@ -168,7 +172,8 @@ void OclEngine::clinfo(std::ostream &info) {
 
 }
 // -------------------------------------------------------------------------------
-int OclEngine::RunBench1(const std::string& function, const int size, const int repeats) {
+int OclEngine::RunBench1(const std::string& function, const int size,
+		const int repeats, const int parallel) {
 	checksFailed = false;
 	allocErrors = 0;
 
@@ -211,125 +216,187 @@ int OclEngine::RunBench1(const std::string& function, const int size, const int 
 	std::vector<cl_int> host(wordCount, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(host.data(), mSIZE);
 
-	int nr = 0;
-	int memStart = 0;
-	size_t failedChunks = 0;
-	bool stopped = false;
-	for (auto &buffer : buffers) { // buffers loop
-		ChunkCheck chk;
-		chk.expectedCrc = expectedCrc;
+	const size_t chunkCount = buffers.size();
+	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
+	// parallel > 1 spreads the chunks over one worker per CPU core
+	int workers = parallel <= 1 ? 1
+			: (int) std::min<size_t>((size_t) parallel, chunkCount);
+	if (workers > 1)
+		out << "Parallel chunk mode: " << workers
+				<< " workers (one chunk per CPU core)" << std::endl;
+	std::atomic<bool> stopped(false);
+	std::atomic<size_t> failedChunks(0);
+	std::atomic<size_t> chunksDone(0);
+	std::mutex outMutex;
 
-		out << "Chunk: " << std::setw(3) << nr ;
-		out << " (" << std::setw(4) << memStart << "-"  << std::setw(4) << (memStart + size) << ")MB";
-		memStart += size;
+	auto runRange = [&](size_t begin, size_t end) {
+		// per worker kernel clone and readback buffer
+		cl_int kerr = CL_SUCCESS;
+		cl::Kernel kernel(prg, function.c_str(), &kerr);
+		std::vector<cl_int> readback(wordCount, FILL_VALUE);
+		if (kerr != CL_SUCCESS) {
+			failedChunks++;
+			std::lock_guard<std::mutex> lk(outMutex);
+			out << "FAILED (kernel clone: " << clErrorName(kerr) << ")"
+					<< std::endl;
+			return;
+		}
+		// own command queue per worker, so the chunks really run in
+		// parallel on the device instead of sharing one queue
+		cl_int qerr = CL_SUCCESS;
+		cl::CommandQueue wqueue(context, device, CL_QUEUE_PROFILING_ENABLE,
+				&qerr);
+		if (qerr != CL_SUCCESS) {
+			failedChunks++;
+			std::lock_guard<std::mutex> lk(outMutex);
+			out << "FAILED (worker command queue: " << clErrorName(qerr) << ")"
+					<< std::endl;
+			return;
+		}
+		for (size_t b = begin; b < end && !stopped.load(); b++) {
+			const int nr = (int) b;
+			const int memStart = (int) (b * (unsigned long) size);
+			ChunkCheck chk;
+			chk.expectedCrc = expectedCrc;
 
-		if (chunkObserver) {
-			ChunkResult started;
-			started.index = nr;
-			started.startMB = memStart - size;
-			started.endMB = memStart;
-			started.phase = CHUNK_STARTED;
-			if (!chunkObserver(started)) { /** Stop button was pressed */
-				stopped = true;
-				break;
+			{
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Chunk: " << std::setw(3) << nr;
+				out << " (" << std::setw(4) << memStart << "-" << std::setw(4)
+						<< (memStart + size) << ")MB";
 			}
-		}
 
-		chk.err = kernel.setArg(0, buffer);
-		chk.step = "setArg";
-
-		// warmup
-		if (chk.err == CL_SUCCESS) {
-			chk.err = queue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
-			chk.step = "warmup enqueueNDRangeKernel";
-		}
-
-		cl::Event myEvent;
-		double tick2 = 0;
-		for (int i = 0; i < repeats && chk.err == CL_SUCCESS; i++) { // repeat loop (for each buffer)
-			chk.err = queue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT), cl::NullRange, NULL, &myEvent);
-			chk.step = "enqueueNDRangeKernel";
-			if (chk.err != CL_SUCCESS)
-				break;
-			chk.err = myEvent.wait();
-			chk.step = "event wait";
-			if (chk.err != CL_SUCCESS)
-				break;
-			cl_int startErr = CL_SUCCESS;
-			cl_int endErr = CL_SUCCESS;
-			cl_ulong tStart = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_START>(&startErr);
-			cl_ulong tEnd = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_END>(&endErr);
-			if (startErr != CL_SUCCESS || endErr != CL_SUCCESS) {
-				chk.err = (startErr != CL_SUCCESS) ? startErr : endErr;
-				chk.step = "profiling info";
-				break;
-			}
-			tick2 += (tEnd - tStart);
-		}
-
-		//error check: read the whole chunk back to the host
-		if (chk.err == CL_SUCCESS) {
-			chk.err = queue.enqueueReadBuffer(buffer, CL_BLOCKING, 0, mSIZE, host.data());
-			chk.step = "enqueueReadBuffer";
-			chk.readOk = (chk.err == CL_SUCCESS);
-		}
-
-		//crc + artifact check of the read back content
-		if (chk.readOk) {
-			chk.crc = crc32::compute(host.data(), mSIZE);
-			const cl_int *words = host.data();
-			for (size_t w = 0; w < wordCount; w++) {
-				if (words[w] != FILL_VALUE) {
-					if (chk.artifacts == 0)
-						chk.firstBadWord = w;
-					chk.artifacts++;
+			if (chunkObserver) {
+				ChunkResult started;
+				started.index = nr;
+				started.startMB = memStart;
+				started.endMB = memStart + size;
+				started.phase = CHUNK_STARTED;
+				if (!chunkObserver(started)) { /** Stop button was pressed */
+					stopped = true;
+					break;
 				}
 			}
-		}
 
-		double avgMs = tick2 / pow(10, 6) / repeats;
-		out << " Speed: ";
-		if (chk.err == CL_SUCCESS && avgMs > 0)
-			out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
-		else
-			out << "n/a ";
-		if (chk.readOk)
-			out << "crc:" << toHex(chk.crc) << " ";
-		if (chk.err != CL_SUCCESS)
-			out << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
-		if (chk.artifacts > 0)
-			out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
-		if (chk.readOk && chk.crc != chk.expectedCrc)
-			out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
-		out << (chk.ok() ? "OK" : "FAILED") << std::endl;
+			chk.err = kernel.setArg(0, buffers[b]);
+		chk.step = "setArg";
 
-		if (!chk.ok()) {
-			failedChunks++;
-			checksFailed = true;
-		}
+			// warmup
+			if (chk.err == CL_SUCCESS) {
+				chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
+				chk.step = "warmup enqueueNDRangeKernel";
+			}
 
-		if (chunkObserver) {
-			ChunkResult result;
-			result.phase = CHUNK_DONE;
-			result.index = nr;
-			result.startMB = memStart - size;
-			result.endMB = memStart;
-			result.speedGbs =
-					(chk.err == CL_SUCCESS && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
-			result.ok = chk.ok();
-			result.crc = chk.crc;
-			result.expectedCrc = chk.expectedCrc;
-			result.artifacts = chk.artifacts;
-			result.firstBadWord = chk.firstBadWord;
+			cl::Event myEvent;
+			double tick2 = 0;
+			for (int i = 0; i < repeats && chk.err == CL_SUCCESS; i++) { // repeat loop (for each buffer)
+				chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT), cl::NullRange, NULL, &myEvent);
+				chk.step = "enqueueNDRangeKernel";
+				if (chk.err != CL_SUCCESS)
+					break;
+				chk.err = myEvent.wait();
+				chk.step = "event wait";
+				if (chk.err != CL_SUCCESS)
+					break;
+				cl_int startErr = CL_SUCCESS;
+				cl_int endErr = CL_SUCCESS;
+				cl_ulong tStart = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_START>(&startErr);
+				cl_ulong tEnd = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_END>(&endErr);
+				if (startErr != CL_SUCCESS || endErr != CL_SUCCESS) {
+					chk.err = (startErr != CL_SUCCESS) ? startErr : endErr;
+					chk.step = "profiling info";
+					break;
+				}
+				tick2 += (tEnd - tStart);
+			}
+
+			//error check: read the whole chunk back to the host
+			if (chk.err == CL_SUCCESS) {
+				chk.err = wqueue.enqueueReadBuffer(buffers[b], CL_BLOCKING, 0, mSIZE,
+					readback.data());
+				chk.step = "enqueueReadBuffer";
+				chk.readOk = (chk.err == CL_SUCCESS);
+			}
+
+			//crc + artifact check of the read back content
+			if (chk.readOk) {
+				chk.crc = crc32::compute(host.data(), mSIZE);
+				const cl_int *words = readback.data();
+				for (size_t w = 0; w < wordCount; w++) {
+					if (words[w] != FILL_VALUE) {
+						if (chk.artifacts == 0)
+							chk.firstBadWord = w;
+						chk.artifacts++;
+					}
+				}
+			}
+
+			double avgMs = tick2 / pow(10, 6) / repeats;
+			{
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << " Speed: ";
+			if (chk.err == CL_SUCCESS && avgMs > 0)
+				out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+			else
+				out << "n/a ";
+			if (chk.readOk)
+				out << "crc:" << toHex(chk.crc) << " ";
 			if (chk.err != CL_SUCCESS)
-				result.error = std::string(clErrorName(chk.err)) + "@" + chk.step;
-			chunkObserver(result);
+				out << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
+			if (chk.artifacts > 0)
+				out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
+			if (chk.readOk && chk.crc != chk.expectedCrc)
+				out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
+				out << (chk.ok() ? "OK" : "FAILED") << std::endl;
+			}
+
+			if (!chk.ok()) {
+				failedChunks++;
+			}
+
+			if (chunkObserver) {
+				ChunkResult result;
+				result.phase = CHUNK_DONE;
+				result.index = nr;
+				result.startMB = memStart - size;
+				result.endMB = memStart;
+				result.speedGbs =
+						(chk.err == CL_SUCCESS && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+				result.ok = chk.ok();
+				result.crc = chk.crc;
+				result.expectedCrc = chk.expectedCrc;
+				result.artifacts = chk.artifacts;
+				result.firstBadWord = chk.firstBadWord;
+				if (chk.err != CL_SUCCESS)
+					result.error = std::string(clErrorName(chk.err)) + "@" + chk.step;
+				chunkObserver(result);
+			}
+
+			chunksDone++;
 		}
-		nr++;
+	};
+
+	if (workers <= 1) {
+		runRange(0, chunkCount);
+	} else {
+		std::vector<std::thread> threads;
+		for (int t = 0; t < workers; t++) {
+			size_t begin = chunkCount * (size_t) t / (size_t) workers;
+			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
+			if (begin == end)
+				continue;
+			threads.push_back(std::thread(runRange, begin, end));
+		}
+		for (size_t t = 0; t < threads.size(); t++)
+			threads[t].join();
 	}
 
+	if (failedChunks > 0)
+		checksFailed = true;
+
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << nr << " chunk(s)"
+		out << "STOPPED (user requested stop) after " << chunksDone.load()
+				<< " chunk(s)"
 				<< std::endl;
 		return 2;
 	}
