@@ -327,16 +327,23 @@ struct VulkanSession {
 	VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
 	VkQueryPool queryPool = VK_NULL_HANDLE; /** NULL when no timestamp support */
 	std::vector<VkBuffer> buffers;
-	std::vector<VkDeviceMemory> bufferMemories;
+	/** slab suballocation: the chunk buffers are bound at offsets inside
+	 * larger device memory slabs, so a driver memory allocation (which
+	 * costs milliseconds on Windows) is paid once per slab - four chunks -
+	 * instead of once per chunk */
+	std::vector<VkDeviceMemory> slabs;
+	VkDeviceMemory slabMem = VK_NULL_HANDLE; /** current slab, NULL if none */
+	size_t slabSize = 0; /** allocation size of the current slab */
+	size_t slabUsed = 0; /** bytes used at the front of the current slab */
 	VkBuffer staging = VK_NULL_HANDLE;
 	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
 
 	void release() {
 		for (size_t i = 0; i < buffers.size(); i++)
-			if (buffers[i] != VK_NULL_HANDLE) {
+			if (buffers[i] != VK_NULL_HANDLE)
 				g_vk.vkDestroyBuffer(device, buffers[i], NULL);
-				g_vk.vkFreeMemory(device, bufferMemories[i], NULL);
-			}
+		for (size_t i = 0; i < slabs.size(); i++)
+			g_vk.vkFreeMemory(device, slabs[i], NULL);
 		if (staging != VK_NULL_HANDLE) {
 			g_vk.vkDestroyBuffer(device, staging, NULL);
 			g_vk.vkFreeMemory(device, stagingMemory, NULL);
@@ -549,6 +556,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	 * watchdog on slow devices.
 	 */
 	const int vkBatch = repeats < 256 ? repeats : 256;
+
+	/** four chunks per device memory slab: the chunk buffers are
+	 * suballocated inside the slab, so vkAllocateMemory - milliseconds on
+	 * Windows - runs once per four chunks instead of once per chunk */
+	const size_t slabBytes = (size_t) chunkBytes * 4;
 
 	// ask the family for as many queues as there are workers (capped by
 	// what it exposes): with a multi queue family the parallel workers
@@ -860,12 +872,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	/**
 	 * Record a group of `count` fill dispatches into one command buffer,
-	 * with a timestamp pair per dispatch and a buffer barrier between the
-	 * dispatches, so every dispatch starts after the previous one finished
-	 * and the timestamps measure honest per-dispatch times. One submit per
-	 * group instead of one per dispatch: on Windows a submit/fence round
-	 * trip costs milliseconds, and hundreds of them per chunk dominated
-	 * the gap between the chunk log lines.
+	 * with a timestamp pair per dispatch. The commands of one command
+	 * buffer execute in order on the queue, so every dispatch starts after
+	 * the previous one finished and the timestamps measure honest
+	 * per-dispatch times - no barriers between them needed (they would
+	 * only drain the GPU once per dispatch). One submit per group instead
+	 * of one per dispatch: on Windows a submit/fence round trip costs
+	 * milliseconds, and hundreds of them per chunk dominated the gap
+	 * between the chunk log lines.
 	 */
 	auto recordBatch = [&](WorkerCtx &w, int count) -> VkResult {
 		VkResult rr = g_vk.vkResetCommandBuffer(w.cb, 0);
@@ -890,24 +904,6 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
 				&vectorCount);
 		for (int i = 0; i < count; i++) {
-			if (useTs && i > 0) {
-				/** order the dispatches on the GPU (write after write
-				 * on the chunk buffer) */
-				VkBufferMemoryBarrier barrier;
-				memset(&barrier, 0, sizeof(barrier));
-				barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-				barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				barrier.srcQueueFamilyIndex = s.queueFamily;
-				barrier.dstQueueFamilyIndex = s.queueFamily;
-				barrier.buffer = s.buffers[w.curBuf];
-				barrier.offset = 0;
-				barrier.size = chunkBytes;
-				g_vk.vkCmdPipelineBarrier(w.cb,
-						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL,
-						1, &barrier, 0, NULL);
-			}
 			if (useTs)
 				g_vk.vkCmdWriteTimestamp(w.cb,
 						VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queryPool,
@@ -957,11 +953,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> allocatedChunks(0);
 	std::mutex outMutex;
 	std::mutex readbackMutex; /** serialises the shared staging readback */
+	std::mutex slabMutex; /** serialises the slab suballocation */
 	const size_t chunkCount = (size_t) chunkLimit;
 	// one slot per chunk up front: every worker fills its own slots, so
 	// the vector never reallocates while the workers run
 	s.buffers.assign(chunkCount, VK_NULL_HANDLE);
-	s.bufferMemories.assign(chunkCount, VK_NULL_HANDLE);
 
 	auto runRange = [&](size_t begin, size_t end, int t) {
 		WorkerCtx w;
@@ -1006,7 +1002,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				}
 			}
 			// allocate this chunk now, so the device memory grows chunk by
-			// chunk with the benchmark progress
+			// chunk with the benchmark progress. The buffer is suballocated
+			// inside a slab of device memory (four chunks per slab): a
+			// vkAllocateMemory of 128 MB costs milliseconds on Windows,
+			// and doing it for every single chunk was the pause before
+			// each chunk's log line in the lazy chunking mode.
 			VkBufferCreateInfo bc;
 			memset(&bc, 0, sizeof(bc));
 			bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1016,7 +1016,6 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 			bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			VkBuffer buffer = VK_NULL_HANDLE;
-			VkDeviceMemory memory = VK_NULL_HANDLE;
 			VkResult aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
 			if (aerr == VK_SUCCESS) {
 				VkMemoryRequirements req;
@@ -1035,14 +1034,37 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
 						if (req.memoryTypeBits & (1u << t))
 							typeIndex = t;
-				VkMemoryAllocateInfo mi;
-				memset(&mi, 0, sizeof(mi));
-				mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-				mi.allocationSize = req.size;
-				mi.memoryTypeIndex = typeIndex;
-				aerr = g_vk.vkAllocateMemory(s.device, &mi, NULL, &memory);
-				if (aerr == VK_SUCCESS)
-					aerr = g_vk.vkBindBufferMemory(s.device, buffer, memory, 0);
+				/** bind into the current slab; start a new one when the
+				 * slab is full (the allocation is serialised across the
+				 * parallel workers) */
+				std::lock_guard<std::mutex> slabLk(slabMutex);
+				const size_t align = req.alignment ? req.alignment : 1;
+				const size_t off = (s.slabUsed + align - 1) / align * align;
+				const size_t slabWant = req.size > slabBytes
+						? req.size : slabBytes;
+				if (s.slabMem != VK_NULL_HANDLE
+						&& off + req.size <= s.slabSize) {
+					aerr = g_vk.vkBindBufferMemory(s.device, buffer,
+							s.slabMem, off);
+					if (aerr == VK_SUCCESS)
+						s.slabUsed = off + req.size;
+				} else {
+					VkMemoryAllocateInfo mi;
+					memset(&mi, 0, sizeof(mi));
+					mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+					mi.allocationSize = slabWant;
+					mi.memoryTypeIndex = typeIndex;
+					VkDeviceMemory slab = VK_NULL_HANDLE;
+					aerr = g_vk.vkAllocateMemory(s.device, &mi, NULL, &slab);
+					if (aerr == VK_SUCCESS) {
+						s.slabs.push_back(slab);
+						s.slabMem = slab;
+						s.slabSize = slabWant;
+						s.slabUsed = req.size;
+						aerr = g_vk.vkBindBufferMemory(s.device, buffer,
+								slab, 0);
+					}
+				}
 			}
 			if (aerr != VK_SUCCESS) {
 				/** device memory used up (or the allocation failed): report
@@ -1053,8 +1075,6 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					out << "Problem !!! allocation failed after "
 							<< allocatedChunks.load() << " chunk(s)" << std::endl;
 				}
-				if (memory != VK_NULL_HANDLE)
-					g_vk.vkFreeMemory(s.device, memory, NULL);
 				if (buffer != VK_NULL_HANDLE)
 					g_vk.vkDestroyBuffer(s.device, buffer, NULL);
 				if (observer) {
@@ -1071,7 +1091,6 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				break;
 			}
 			s.buffers[b] = buffer;
-			s.bufferMemories[b] = memory;
 			allocatedChunks++;
 			w.curBuf = b;
 
@@ -1158,13 +1177,21 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					readOk = (err == VK_SUCCESS && mapped != NULL);
 					if (readOk) {
 						crc = crc32::compute(mapped, (size_t) mSIZE);
-						const unsigned int *words =
-								(const unsigned int *) mapped;
-						for (int word = 0; word < mCOUNT; word++) {
-							if (words[word] != FILL_VALUE) {
-								if (artifacts == 0)
-									firstBadWord = word;
-								artifacts++;
+						if (crc != expectedCrc) {
+							/** the content is wrong: scan for the bad
+							 * words so the log can report how many and
+							 * where. On a matching CRC the scan would
+							 * only re-read the whole (possibly
+							 * write-combined) staging memory for a
+							 * 2^-32 event. */
+							const unsigned int *words =
+									(const unsigned int *) mapped;
+							for (int word = 0; word < mCOUNT; word++) {
+								if (words[word] != FILL_VALUE) {
+									if (artifacts == 0)
+										firstBadWord = word;
+									artifacts++;
+								}
 							}
 						}
 						g_vk.vkUnmapMemory(s.device, s.stagingMemory);
