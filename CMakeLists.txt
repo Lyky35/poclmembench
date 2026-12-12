@@ -21,8 +21,13 @@ find_package(Boost QUIET COMPONENTS program_options)
 include_directories(${Boost_INCLUDE_DIRS} lib/embed-resource ${PROJECT_BINARY_DIR})
 
 if(Boost_FOUND)
-	add_executable(poclmembench src/main.cpp src/OclEngine.cpp src/ProgramOptions.cpp)
+	add_executable(poclmembench src/main.cpp src/OclEngine.cpp src/DxgiVram.cpp src/ProgramOptions.cpp)
 	target_link_libraries(poclmembench OpenCL::OpenCL Boost::program_options)
+	if(WIN32)
+		# free dedicated VRAM via DXGI (Windows only; the other platforms
+		# compile DxgiVram.cpp to the inline fallbacks)
+		target_link_libraries(poclmembench dxgi)
+	endif()
 else()
 	message(WARNING "Boost program_options not found - skipping the CLI target poclmembench")
 endif()
@@ -34,12 +39,13 @@ if(WIN32)
 	set(GUI_SOURCES
 		src/main_gui.cpp
 		src/OclEngine.cpp
+		src/DxgiVram.cpp
 		src/CudaBackend.cpp
 		src/VulkanBackend.cpp)
 	list(APPEND GUI_SOURCES src/RocmBackend.cpp)
 
 	add_executable(poclmembench-gui WIN32 ${GUI_SOURCES})
-	target_link_libraries(poclmembench-gui OpenCL::OpenCL comctl32)
+	target_link_libraries(poclmembench-gui OpenCL::OpenCL comctl32 dxgi)
 	if(MINGW)
 		# --allow-multiple-definition: cl2.hpp emits weak definitions of its
 		# static members in every TU, COFF/ld needs help merging them.

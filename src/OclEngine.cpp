@@ -15,6 +15,7 @@
 #include <vector>
 #include "OclEngine.hpp"
 #include "Crc32.hpp"
+#include "DxgiVram.hpp"
 #include "FailCluster.hpp"
 #include "VramPolicy.hpp"
 
@@ -429,6 +430,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			 * it; the slow tail as a low speed next to plenty of free
 			 * memory (throttle or paged-out buffers, not the budget) */
 			const unsigned long long ramAvail = hostAvailBytes();
+			/** free dedicated VRAM: the DXGI budget the plan budgets
+			 * over, re-queried per chunk - when it shrinks mid-run
+			 * another process grabbed VRAM and the driver starts
+			 * paging; 0 when DXGI is unavailable */
+			unsigned long long vramBudget = dxgiDedicatedBudgetNow();
 			const double prevBest = bestSpeed.load();
 			if (speedGbs > prevBest)
 				bestSpeed.store(speedGbs);
@@ -457,8 +463,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				if (chk.readOk && chk.crc != chk.expectedCrc)
 					out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
 				out << (chk.ok() ? "OK" : "FAILED");
-				out << " [free ram:" << ramAvail / (1024ull * 1024ull)
-						<< " MB]";
+				out << " [free";
+				if (vramBudget > 0)
+					out << " vram:" << vramBudget / (1024ull * 1024ull)
+							<< " MB";
+				out << " ram:" << ramAvail / (1024ull * 1024ull) << " MB]";
 				out << std::endl;
 			}
 
@@ -476,8 +485,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 						<< std::setprecision(2) << speedGbs
 						<< " GByte/s, best so far " << prevBest
 						<< " - fill " << avgMs << " ms of " << wallMs
-						<< " ms wall, free ram "
-						<< ramAvail / (1024ull * 1024ull) << " MB, "
+						<< " ms wall, free";
+				if (vramBudget > 0)
+					out << " vram:" << vramBudget / (1024ull * 1024ull)
+							<< " MB";
+				out << " ram:" << ramAvail / (1024ull * 1024ull) << " MB, "
 						<< chunksDone.load() + 1 << " chunk(s) done so far"
 						<< std::endl;
 			}
@@ -608,18 +620,29 @@ size_t OclEngine::AllocBuffers(int chunkSize) {
 	}
 	cl_ulong mGlobalMemSize = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
 	/** OpenCL has no free memory query, so the run budgets over the total
-	 * and reserves the common headroom (total/8, minimum 256 MB): on a
-	 * card with a display attached the desktop keeps its share by itself.
-	 * The earlier total/16 (minimum 128 MB) still overfilled the device -
-	 * the WDDM driver evicted and paged the chunks around and the last
-	 * chunks crawled - and the reservation is now visible in the log so
-	 * the fill target can be checked against the free VRAM. */
+	 * and reserves the common headroom (total/8, minimum 256 MB). The
+	 * fixed headroom is a guess though: on a card whose desktop already
+	 * holds more than the guess the WDDM driver evicted and paged the
+	 * chunks around and the last chunks crawled (VRAM at 99% before the
+	 * tail). On Windows the real figure is available - DXGI reports the
+	 * dedicated (LOCAL) segment budget the OS grants this process, and
+	 * staying under it is what keeps the driver from paging - so the run
+	 * fills the smaller of the headroom estimate and that budget. */
 	cl_ulong headroom = vramHeadroomBytes(mGlobalMemSize);
-	cl_ulong fillMem = mGlobalMemSize > headroom ? mGlobalMemSize - headroom : 0;
+	cl_ulong budgetMem =
+			mGlobalMemSize > headroom ? mGlobalMemSize - headroom : 0;
+	unsigned long long dxgiBudget = dxgiDedicatedBudget(mGlobalMemSize);
+	cl_ulong fillMem = budgetMem;
+	if (dxgiBudget > 0 && dxgiBudget < fillMem)
+		fillMem = (cl_ulong) dxgiBudget;
 	out << "VRAM: " << mGlobalMemSize / (1UL << 20) << " MB total, "
-			<< headroom / (1UL << 20) << " MB headroom reserved "
-			<< "(OpenCL reports no free memory), filling "
-			<< fillMem / (1UL << 20) << " MB" << std::endl;
+			<< headroom / (1UL << 20) << " MB headroom reserved";
+	if (dxgiBudget > 0)
+		out << ", dedicated-VRAM budget " << dxgiBudget / (1UL << 20)
+				<< " MB (DXGI local segment)";
+	else
+		out << " (OpenCL reports no free memory)";
+	out << ", filling " << fillMem / (1UL << 20) << " MB" << std::endl;
 	if (fillMem == 0 || (cl_ulong) mSIZE > fillMem) {
 		out << "Problem !!! chunk " << chunkSize << " MB does not fit into "
 				<< "the fillable VRAM" << std::endl;
@@ -713,12 +736,16 @@ size_t OclEngine::plannedChunkCount(int chunkSize) const {
 	if (mSIZE <= 1)
 		return 0;
 	// same formula as AllocBuffers(): the total minus the reserved
-	// headroom, whole chunks plus the uneven final chunk
+	// headroom, capped by the DXGI dedicated-VRAM budget, whole chunks
+	// plus the uneven final chunk
 	const cl_ulong globalMem = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
 	const cl_ulong headroom = vramHeadroomBytes(globalMem);
 	if (globalMem <= headroom)
 		return 0;
-	const cl_ulong budget = globalMem - headroom;
+	cl_ulong budget = globalMem - headroom;
+	const unsigned long long dxgiBudget = dxgiDedicatedBudget(globalMem);
+	if (dxgiBudget > 0 && dxgiBudget < budget)
+		budget = (cl_ulong) dxgiBudget;
 	/** the shared plan formula (VramPolicy.hpp): whole chunks plus the
 	 * uneven final chunk; a budget below one chunk plans nothing, the
 	 * same refusal AllocBuffers() makes */

@@ -248,3 +248,36 @@ Working list, top to bottom. Commit + push after each completed step.
 - [ ] Round-6 tail root cause: still needs the user's log from a slow
       3+-core run (chunk lines + SLOW CHUNK lines) to pin the 8/9 GB/s
       tail as over-allocation, paging or throttle.
+
+## Round 8: OpenCL budgets over the free dedicated VRAM (DXGI)
+
+User report: 7900 XTX, OpenCL, 128 MB chunks, 4 cores - chunks slow
+down from ~156 on with VRAM at 99%. The math confirms over-allocation:
+24 GB card, fixed headroom total/8 = 3 GB, plan = 168 chunks = 21 GB;
+at chunk 156 the run holds 19.5 GB and 99% total means the desktop side
+holds ~4.3 GB - more than the headroom - so the plan outruns the free
+VRAM and WDDM evicts/paging starts. "It should be checking free vram,
+not system ram - dedicated vram."
+
+- [x] Free dedicated VRAM on Windows via DXGI: the adapter's LOCAL
+      segment (dedicated VRAM; NON_LOCAL is the shared system memory)
+      reports the budget the OS grants the process - staying under it is
+      what keeps WDDM from paging. New DxgiVram.hpp/.cpp matches the
+      adapter to the device by its dedicated memory size (25% tolerance,
+      closest wins) and sanity-gates the figure (0 < budget <= dedicated;
+      a software rasterizer's uncapped budget reads as 0).
+- [x] OpenCL engine: the run fills the smaller of the headroom estimate
+      and the DXGI budget; the VRAM line logs the budget when DXGI
+      answers. plannedChunkCount() plans the same, and the chunk lines
+      plus the SLOW CHUNK diagnostic now carry [free vram:...] like
+      CUDA/ROCm do - a budget that shrinks mid-run is the smoking gun
+      for another process grabbing VRAM.
+- [x] GUI chunk map: the OpenCL plan caps at the same DXGI budget, so
+      the desktop's share shows up as a shorter map instead of chunks
+      the driver later evicts.
+- [x] Fallback everywhere: no DXGI, no matching adapter, or an unsane
+      figure keeps the previous headroom-based budget.
+- [x] Verified: Linux ctest 4/4; mingw GUI+CLI build clean (only new
+      import: dxgi.dll, a core Windows DLL); Wine smoke clean; the DXGI
+      module exercised under Wine (match, re-query, re-match, sanity
+      gate, close). Real-GPU behaviour pending the user's next run.

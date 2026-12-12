@@ -27,6 +27,7 @@
 #include "OclEngine.hpp"
 #include "BenchBackend.hpp"
 #include "Version.h"
+#include "DxgiVram.hpp"
 #include "VramPolicy.hpp"
 #include "CudaBackend.hpp"
 #include "RocmBackend.hpp"
@@ -739,6 +740,17 @@ static void rebuildGrid() {
 			unsigned long long headroom = vramHeadroomBytes(deviceMem);
 			unsigned long long budgetBytes =
 					budget > headroom ? budget - headroom : 0;
+			/** OpenCL: the run fills the smaller of the headroom
+			 * estimate and the DXGI dedicated-VRAM budget (the engine
+			 * budgets exactly that), so the map plans the same - the
+			 * desktop's share shows up as a shorter map instead of
+			 * chunks the driver later evicts */
+			if (selectedBackend() == BACKEND_OPENCL) {
+				unsigned long long dxgiBudget =
+						dxgiDedicatedBudget(deviceMem);
+				if (dxgiBudget > 0 && dxgiBudget < budgetBytes)
+					budgetBytes = dxgiBudget;
+			}
 			/** uneven last chunk: the shared plan formula
 			 * (VramPolicy.hpp) turns the budget remainder into a
 			 * smaller final block - the map shows exactly what the

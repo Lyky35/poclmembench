@@ -34,7 +34,7 @@ if [ ! -f "$BUILD/libopencl.a" ]; then
 		--input-def win32/OpenCL.def
 fi
 
-SOURCES=(src/main_gui.cpp src/OclEngine.cpp src/CudaBackend.cpp src/RocmBackend.cpp src/VulkanBackend.cpp)
+SOURCES=(src/main_gui.cpp src/OclEngine.cpp src/DxgiVram.cpp src/CudaBackend.cpp src/RocmBackend.cpp src/VulkanBackend.cpp)
 OBJECTS=()
 for src in "${SOURCES[@]}"; do
 	obj="$BUILD/$(basename "$src" .cpp).gui.o"
@@ -48,7 +48,7 @@ echo "linking $BUILD/poclmembench-gui.exe"
 # members in every TU, COFF/ld needs help merging them.
 # -static: self contained exe, no libwinpthread/libstdc++ DLLs needed
 "$CXX" -mwindows -static -o "$BUILD/poclmembench-gui.exe" "${OBJECTS[@]}" \
-	-L"$BUILD" -lopencl -lcomctl32 -Wl,--allow-multiple-definition
+	-L"$BUILD" -lopencl -lcomctl32 -ldxgi -Wl,--allow-multiple-definition
 "$STRIP" "$BUILD/poclmembench-gui.exe"
 
 echo "done: $BUILD/poclmembench-gui.exe"
