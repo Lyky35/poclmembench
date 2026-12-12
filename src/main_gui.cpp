@@ -75,6 +75,9 @@ static const int WINDOW_H = 620;
 #define GRID_X    12
 #define LEGEND_H  22
 #define GRID_MARGIN 6 /** gap between grid, log button and log window */
+/** height of the hint strip while no chunk map is loaded: the freed
+ * height goes to the log window instead of leaving dead space open */
+#define GRID_PLACEHOLDER_H 48
 /** log toggle button row between the grid and the log window */
 #define LOG_BTN_H 22
 
@@ -318,8 +321,10 @@ static void initRichEdit() {
  * "log to file" row, the file row above the status bar. The grid top hugs
  * the chunk row while the red warning is hidden and drops one row while
  * the warning is shown, so no dead band is left between the controls and
- * the segments. Called on every resize, on log show/hide and on warning
- * show/hide, so the whole bottom scales with the window. */
+ * the segments; an unloaded chunk map collapses to its slim hint strip and
+ * the log window takes the freed height. Called on every resize, on log
+ * show/hide and on warning show/hide, so the whole bottom scales with the
+ * window. */
 static void layoutBottom(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
@@ -344,23 +349,38 @@ static void layoutBottom(HWND hwnd) {
 	int availH = fileRowY - GRID_MARGIN - g_gridTop;
 	if (availH < 40)
 		availH = 40;
+	/** an unloaded chunk map only needs its slim hint strip: the freed
+	 * height goes to the log window, so no big empty area is left open
+	 * between the controls and the log */
+	bool mapEmpty = g_chunkStates.empty();
 	int gridH = availH;
 	if (g_logVisible && g_logEdit) {
 		// the log toggle row and the log window share the space with the
-		// grid: the log gets a bit under half of the usable space, never
-		// less than LOG_MIN_H; the grid keeps whatever is left (min 40 px)
+		// grid: the log gets a bit under half of the usable space (or the
+		// whole space the placeholder map frees up), never less than
+		// LOG_MIN_H; the grid keeps whatever is left (min 40 px)
 		int usable = availH - LOG_BTN_H - GRID_MARGIN;
 		if (usable < 40)
 			usable = 40;
-		int logH = usable * 2 / 5;
-		if (logH < LOG_MIN_H)
-			logH = LOG_MIN_H;
-		gridH = usable - logH;
-		if (gridH < 40) {
-			gridH = 40;
+		int logH;
+		if (mapEmpty) {
+			gridH = GRID_PLACEHOLDER_H;
+			if (gridH > usable)
+				gridH = usable;
 			logH = usable - gridH;
-			if (logH < LOG_MIN_H)
-				logH = LOG_MIN_H;
+		} else {
+			logH = usable * 2 / 5;
+			gridH = usable - logH;
+		}
+		if (logH < LOG_MIN_H) {
+			logH = LOG_MIN_H;
+			gridH = usable - logH;
+			if (gridH < 40) {
+				gridH = 40;
+				logH = usable - gridH;
+				if (logH < LOG_MIN_H)
+					logH = LOG_MIN_H;
+			}
 		}
 		int btnY = g_gridTop + gridH + GRID_MARGIN;
 		int logTop = btnY + LOG_BTN_H + GRID_MARGIN;
@@ -371,12 +391,16 @@ static void layoutBottom(HWND hwnd) {
 		MoveWindow(g_logButton, GRID_X, btnY, 110, LOG_BTN_H, TRUE);
 		MoveWindow(g_logEdit, GRID_X, logTop, w, logH, TRUE);
 	} else {
-		// log hidden: the toggle row sits right above the file row, the
-		// grid takes everything between the controls and the button
+		// log hidden: the toggle row sits right above the file row; the
+		// grid takes everything between the controls and the button, and
+		// an unloaded map fills it (the centred hint reads as an empty
+		// panel, not as leftover dead space)
 		int btnY = fileRowY - GRID_MARGIN - LOG_BTN_H;
-		gridH = btnY - GRID_MARGIN - g_gridTop;
-		if (gridH < 40)
-			gridH = 40;
+		if (!mapEmpty) {
+			gridH = btnY - GRID_MARGIN - g_gridTop;
+			if (gridH < 40)
+				gridH = 40;
+		}
 		MoveWindow(g_logButton, GRID_X, btnY, 110, LOG_BTN_H, TRUE);
 	}
 	int gridW = rc.right - 12 - GRID_X;
@@ -552,6 +576,16 @@ static void computeLayout(size_t n) {
 	g_layout.rows = (int) ((n + cols - 1) / cols);
 }
 
+/** vertical offset of the block map inside the grid rect: the map is
+ * centred in the space left under the legend, so a short map (few large
+ * chunks) does not hug the top edge with dead space below it */
+static int gridOffsetY() {
+	int availH = g_gridRect.bottom - g_gridRect.top - LEGEND_H;
+	int blockH = g_layout.rows * (g_layout.cell + g_layout.gap) - g_layout.gap;
+	int off = (availH - blockH) / 2;
+	return off > 0 ? off : 0;
+}
+
 /** schedule a repaint of the grid area */
 static void redrawGrid() {
 	if (!g_main)
@@ -680,11 +714,18 @@ static void rebuildGrid() {
 	g_chunkResults.assign(n, ChunkResult());
 	computeLayout(n);
 	redrawGrid();
+	/** the grid/log split depends on whether a map is loaded (the
+	 * placeholder strip frees its height to the log), so the bottom
+	 * layout re-runs whenever the chunk states change */
+	if (g_main)
+		layoutBottom(g_main);
 }
 
 static void drawLegend(HDC hdc, int y) {
 	static const char *labels[4] = { "waiting", "running", "OK", "FAILED" };
-	int x = GRID_X;
+	/** bitmap-local coords (see drawGrid): the legend starts at the
+	 * left edge of the grid bitmap, not at the client margin */
+	int x = 0;
 	HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
 	SetBkMode(hdc, TRANSPARENT);
 	SetTextColor(hdc, RGB(60, 60, 60));
@@ -699,16 +740,19 @@ static void drawLegend(HDC hdc, int y) {
 	SelectObject(hdc, oldFont);
 }
 
-/** paint all chunk blocks plus the legend into hdc (client coords) */
+/** paint all chunk blocks plus the legend into hdc (bitmap-local coords:
+ * WM_PAINT hands over a double buffer whose origin is the top-left of the
+ * grid rect, so blocks are placed relative to it, not in client coords) */
 static void drawGrid(HDC hdc) {
-	const int left = g_gridRect.left;
-	const int top = g_gridRect.top;
-	const int bottom = g_gridRect.bottom;
+	const int left = 0;
+	const int top = 0;
+	const int bottom = g_gridRect.bottom - g_gridRect.top;
+	const int width = g_gridRect.right - g_gridRect.left;
 	if (g_chunkStates.empty()) {
 		HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
 		SetBkMode(hdc, TRANSPARENT);
 		SetTextColor(hdc, RGB(110, 110, 110));
-		RECT tr = { left, top, g_gridRect.right, bottom };
+		RECT tr = { left, top, width, bottom };
 		DrawTextA(hdc, "No chunk map yet - pick a device and run a test", -1,
 				&tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 		SelectObject(hdc, oldFont);
@@ -716,11 +760,12 @@ static void drawGrid(HDC hdc) {
 	}
 	HPEN pen = (g_layout.cell >= 5) ? g_chunkPen
 			: (HPEN) GetStockObject(NULL_PEN);
+	const int offY = gridOffsetY();
 	for (size_t i = 0; i < g_chunkStates.size(); i++) {
 		int row = (int) (i / g_layout.cols);
 		int col = (int) (i % g_layout.cols);
 		int x = left + col * (g_layout.cell + g_layout.gap);
-		int y = top + row * (g_layout.cell + g_layout.gap);
+		int y = top + offY + row * (g_layout.cell + g_layout.gap);
 		HGDIOBJ oldBrush = SelectObject(hdc, g_chunkBrushes[g_chunkStates[i]]);
 		HGDIOBJ oldPen = SelectObject(hdc, pen);
 		RoundRect(hdc, x, y, x + g_layout.cell, y + g_layout.cell, 3, 3);
@@ -728,7 +773,8 @@ static void drawGrid(HDC hdc) {
 		SelectObject(hdc, oldPen);
 	}
 	// legend under the blocks when there is room
-	int legendY = top + g_layout.rows * (g_layout.cell + g_layout.gap) + 4;
+	int legendY = top + offY
+			+ g_layout.rows * (g_layout.cell + g_layout.gap) + 4;
 	if (legendY + 14 <= bottom)
 		drawLegend(hdc, legendY);
 }
@@ -1779,11 +1825,14 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 				|| x >= g_gridRect.right || y >= g_gridRect.bottom)
 			return 0;
 		int step = g_layout.cell + g_layout.gap;
+		const int offY = gridOffsetY();
 		int col = (x - g_gridRect.left) / step;
-		int row = (y - g_gridRect.top) / step;
+		int row = (y - g_gridRect.top - offY) / step;
+		if (row < 0)
+			return 0; // above the centred block map
 		// click must land inside a block, not in the gap
 		if (x - g_gridRect.left - col * step > g_layout.cell
-				|| y - g_gridRect.top - row * step > g_layout.cell)
+				|| y - g_gridRect.top - offY - row * step > g_layout.cell)
 			return 0;
 		size_t idx = (size_t) row * (size_t) g_layout.cols + (size_t) col;
 		if (idx >= g_chunkStates.size() || g_chunkStates[idx] == CS_IDLE)

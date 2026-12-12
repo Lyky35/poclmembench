@@ -125,3 +125,21 @@ Working list, top to bottom. Commit + push after each completed step.
       the chunk to the device maximum and logs it instead of failing with
       CL_INVALID_BUFFER_SIZE; the GUI chunk dropdown no longer offers
       sizes above the selected OpenCL device's max buffer size.
+
+## Round 3 feedback: chunk map space + fit
+
+- [x] Unloaded chunk map left a big empty area: the grid rect kept the
+      full height with only the centred hint line in it. layoutBottom()
+      now collapses the grid to a slim GRID_PLACEHOLDER_H strip while
+      g_chunkStates is empty and hands the freed height to the log window;
+      rebuildGrid() re-runs layoutBottom() so the split adapts the moment
+      a device is picked. With the log hidden the strip fills the area and
+      the centred hint reads as an empty panel.
+- [x] Chunk map incorrectly fitted / sectors in the wrong place: drawGrid()
+      placed the blocks in absolute client coordinates while WM_PAINT hands
+      it a double-buffer bitmap whose origin is the grid rect's top-left,
+      so everything landed offset by the grid position and got clipped.
+      drawGrid()/drawLegend() now work in bitmap-local coordinates; the
+      block map is additionally centred vertically (gridOffsetY()) inside
+      the space under the legend so a short map (few large chunks) does not
+      hug the top edge, and the click hit-test follows the same offset.
