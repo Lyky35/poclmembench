@@ -177,3 +177,26 @@ Working list, top to bottom. Commit + push after each completed step.
       - the chunk memory type line ("device-local" vs "SYSTEM memory")
         and the host-clock cross check stay as the diagnostics; waiting
         for the user's log to confirm which of these applies.
+
+## Round 5 feedback: over-allocating VRAM
+
+- [x] Over-allocating VRAM (tail crawl with 3+ cores; ROCm filling all
+      free memory with 2 cores + 2048 MB chunks on the 7900 XTX): the
+      fill budgets claimed too much of the card, the WDDM driver then
+      evicted and paged the chunks around. New common rule
+      (VramPolicy.hpp): headroom = total/8, minimum 256 MB (was
+      total/16, minimum 128 MB), budgeted over the free VRAM where the
+      backend can query it -
+      - ROCm/CUDA: budget = free - headroom (were free - total/16);
+        ROCm's enumerate() already queried hipMemGetInfo per device and
+        threw the free bytes away, they now ride along in
+        BackendDeviceInfo.freeMem;
+      - OpenCL/Vulkan: no free-memory API exists, budget = total -
+        headroom (Vulkan used to claim the whole heap), and both log
+        the reserved headroom and the fill target;
+      - the (chunkBytes - 1) planning trick could claim one chunk more
+        than fits (the last allocation then failed with a "Problem !!!"
+        line): backends and GUI map plan whole chunks only now.
+- [x] GUI chunk map plans over the free VRAM when the device reports it
+      (ROCm), so the map shows what the run will actually allocate
+      instead of the whole card.

@@ -22,6 +22,7 @@
 
 #include "CudaBackend.hpp"
 #include "Crc32.hpp"
+#include "VramPolicy.hpp"
 #include "CudaKernelPTX.hpp"
 #include "FailCluster.hpp"
 
@@ -420,6 +421,11 @@ std::vector<BackendDeviceInfo> enumerate() {
 		info.name = name;
 		info.vendor = "NVIDIA Corporation";
 		info.globalMem = (unsigned long long) mem;
+		/** cuMemGetInfo needs a current context, and enumerate() must
+		 * not create one just to read a number the GUI only uses to plan
+		 * the chunk map - run() queries the free VRAM (and the log
+		 * carries it), the map falls back to the total */
+		info.freeMem = 0;
 		info.isGpu = true;
 		info.kind = BACKEND_CUDA;
 		list.push_back(info);
@@ -638,23 +644,27 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	// allocate chunks until the free device memory is used up, same
 	// formula as OclEngine::AllocBuffers() but over the free part only:
-	// VRAM that is already in use stays untouched. A headroom of total/16
-	// (minimum 128 MB) is left for the driver so the last chunks cannot
-	// starve the desktop; without the free query the total is used.
+	// VRAM that is already in use stays untouched. The headroom (total/8,
+	// minimum 256 MB, see VramPolicy.hpp) is left for the desktop, the
+	// driver and the system so the run cannot starve them - the earlier
+	// total/16 still filled a Windows card with a display attached to the
+	// brim and the driver evicted and paged the chunks around. Without
+	// the free query the total is used.
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
 	unsigned long long allocMem = totalMem;
 	if (haveFree) {
-		unsigned long long headroom = totalMem / 16;
-		if (headroom < 128ull * 1024 * 1024)
-			headroom = 128ull * 1024 * 1024;
+		unsigned long long headroom = vramHeadroomBytes(totalMem);
 		allocMem = freeMem > headroom ? freeMem - headroom : freeMem;
 	}
 	std::vector<CUdeviceptr> buffers;
 	/** address range of every chunk allocation, for the VRAM diagnostics
 	 * (chunk lines carry it, failing chunks get clustered by it) */
 	std::vector<failcluster::Range> addrRanges;
-	for (unsigned long long i = 0; i < allocMem / (chunkBytes - 1); i++) {
+	// whole chunks only: the (chunkBytes - 1) trick could plan one chunk
+	// more than fits, and the last cuMemAlloc then failed with a
+	// "Problem !!!" line although the budget was met
+	for (unsigned long long i = 0; i < allocMem / chunkBytes; i++) {
 		CUdeviceptr p = 0;
 		if (g_cuda.cuMemAlloc(&p, (size_t) chunkBytes) == 0) {
 			buffers.push_back(p);

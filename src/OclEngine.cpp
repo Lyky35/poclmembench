@@ -15,6 +15,7 @@
 #include "OclEngine.hpp"
 #include "Crc32.hpp"
 #include "FailCluster.hpp"
+#include "VramPolicy.hpp"
 
 namespace {
 
@@ -541,13 +542,14 @@ size_t OclEngine::AllocBuffers(int chunkSize) {
 		return 0;
 	}
 	cl_ulong mGlobalMemSize = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
-	/** OpenCL reports no free memory, so the run fills everything but a
-	 * headroom the same rule as the CUDA/ROCm backends reserve (total/16,
-	 * minimum 128 MB): desktop, driver and other processes keep their VRAM
-	 * and the benchmark never tries to claim it */
-	cl_ulong headroom = mGlobalMemSize / 16;
-	if (headroom < (128UL << 20))
-		headroom = 128UL << 20;
+	/** OpenCL has no free memory query, so the run budgets over the total
+	 * and reserves the common headroom (total/8, minimum 256 MB): on a
+	 * card with a display attached the desktop keeps its share by itself.
+	 * The earlier total/16 (minimum 128 MB) still overfilled the device -
+	 * the WDDM driver evicted and paged the chunks around and the last
+	 * chunks crawled - and the reservation is now visible in the log so
+	 * the fill target can be checked against the free VRAM. */
+	cl_ulong headroom = vramHeadroomBytes(mGlobalMemSize);
 	cl_ulong fillMem = mGlobalMemSize > headroom ? mGlobalMemSize - headroom : 0;
 	out << "VRAM: " << mGlobalMemSize / (1UL << 20) << " MB total, "
 			<< headroom / (1UL << 20) << " MB headroom reserved "
@@ -629,9 +631,13 @@ size_t OclEngine::plannedChunkCount(int chunkSize) const {
 	const uint64_t mSIZE = (uint64_t) chunkSize * (1ull << 20);
 	if (mSIZE <= 1)
 		return 0;
-	// same formula as AllocBuffers()
-	return (size_t) (device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>()
-			/ (mSIZE - 1));
+	// same formula as AllocBuffers(): the total minus the reserved
+	// headroom, whole chunks only
+	const cl_ulong globalMem = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
+	const cl_ulong headroom = vramHeadroomBytes(globalMem);
+	if (globalMem <= headroom)
+		return 0;
+	return (size_t) ((globalMem - headroom) / mSIZE);
 }
 // -------------------------------------------------------------------------------
 OclEngine::~OclEngine() {

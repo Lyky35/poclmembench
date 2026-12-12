@@ -24,6 +24,10 @@ struct BackendDeviceInfo {
 	std::string name;
 	std::string vendor;
 	unsigned long long globalMem; /** bytes */
+	/** bytes the device reports free right now (desktop and driver usage
+	 * excluded), 0 when the backend cannot query it - the GUI chunk map
+	 * then plans over the total, like those backends do */
+	unsigned long long freeMem = 0;
 	bool isGpu;
 	BackendKind kind;
 };

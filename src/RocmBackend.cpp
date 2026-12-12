@@ -39,6 +39,7 @@
 
 #include "RocmBackend.hpp"
 #include "Crc32.hpp"
+#include "VramPolicy.hpp"
 #include "FailCluster.hpp"
 
 namespace {
@@ -251,6 +252,9 @@ std::vector<BackendDeviceInfo> enumerate() {
 		info.name = name;
 		info.vendor = "AMD";
 		info.globalMem = (unsigned long long) totalBytes;
+		/** the free part (desktop and driver usage excluded) is what the
+		 * run budgets over; the GUI chunk map plans from it too */
+		info.freeMem = (unsigned long long) freeBytes;
 		info.isGpu = true;
 		info.kind = BACKEND_ROCM;
 		list.push_back(info);
@@ -335,15 +339,18 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	 * driver - on Windows the display and the GPU driver then evict and
 	 * page the benchmark buffers around and the fill speed collapses -
 	 * so the allocation stops while this much memory is still free.
+	 * The headroom is the common rule (total/8, minimum 256 MB, see
+	 * VramPolicy.hpp); the earlier total/16 (minimum 128 MB) still left
+	 * a Windows card with a display attached almost full and the driver
+	 * evicted the chunks around.
 	 */
-	unsigned long long headroom = totalBytes / 16;
-	if (headroom < 128ull * 1024 * 1024)
-		headroom = 128ull * 1024 * 1024;
-	/** one slot per chunk the free memory (minus the headroom) holds */
+	unsigned long long headroom = vramHeadroomBytes(totalBytes);
+	/** one slot per chunk the free memory (minus the headroom) holds;
+	 * whole chunks only, the per-chunk check below stays authoritative */
 	unsigned long long allocMem = freeBytes > headroom
 			? freeBytes - headroom
 			: freeBytes;
-	unsigned long long capacity = allocMem / (chunkBytes - 1);
+	unsigned long long capacity = allocMem / chunkBytes;
 	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
 		capacity = (unsigned long long) maxChunks;
 	std::vector<void *> buffers((size_t) capacity, NULL);

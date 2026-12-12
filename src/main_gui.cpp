@@ -27,6 +27,7 @@
 #include "OclEngine.hpp"
 #include "BenchBackend.hpp"
 #include "Version.h"
+#include "VramPolicy.hpp"
 #include "CudaBackend.hpp"
 #include "RocmBackend.hpp"
 #include "VulkanBackend.hpp"
@@ -622,6 +623,24 @@ static unsigned long long selectedDeviceMem() {
 	return deviceMem;
 }
 
+/** free device memory in bytes of the selected device, 0 when the backend
+ * cannot query it or nothing usable is selected. Only the ROCm device list
+ * carries it (hipMemGetInfo in enumerate()); the CUDA query needs a current
+ * context and enumerate() stays side effect free, OpenCL and Vulkan have no
+ * free memory API at all. The chunk map plans over the total then, exactly
+ * like those backends budget their run. */
+static unsigned long long selectedDeviceFreeMem() {
+	BackendKind backend = selectedBackend();
+	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
+	if (backend != BACKEND_OPENCL) {
+		if (p != CB_ERR && p < (int) g_backendDevs[backend].size())
+			return g_backendDevs[backend][p].freeMem;
+		if (!g_backendDevs[backend].empty())
+			return g_backendDevs[backend][0].freeMem;
+	}
+	return 0;
+}
+
 /** CL_DEVICE_MAX_MEM_ALLOC_SIZE of the selected OpenCL device in MB, 0
  * when unknown (nothing selected, or a non-OpenCL backend where the
  * per-buffer cap does not apply). The chunk dropdown stays below this so
@@ -703,12 +722,18 @@ static void rebuildGrid() {
 		uint64_t mSIZE =
 				(uint64_t) currentChunkMB() * (1024ull * 1024ull);
 		if (mSIZE > 1) {
-			// same fill model as OclEngine::AllocBuffers(): everything
-			// but the reserved headroom (total/16, minimum 128 MB)
-			unsigned long long headroom = deviceMem / 16;
-			if (headroom < (128ULL << 20))
-				headroom = 128ULL << 20;
-			n = (size_t) ((deviceMem - headroom) / mSIZE);
+			// same fill model as the backends: budget over the free VRAM
+			// when the device reports it (ROCm does), otherwise over the
+			// total, minus the reserved headroom (total/8, minimum
+			// 256 MB) - the map plans what the run will actually
+			// allocate instead of claiming the whole card
+			unsigned long long budget = deviceMem;
+			unsigned long long freeMem = selectedDeviceFreeMem();
+			if (freeMem > 0 && freeMem < budget)
+				budget = freeMem;
+			unsigned long long headroom = vramHeadroomBytes(deviceMem);
+			n = budget > headroom ? (size_t) ((budget - headroom) / mSIZE)
+					: 0;
 			if (n > 100000)
 				n = 100000; // sanity cap
 		}

@@ -40,6 +40,7 @@ typedef void *ModuleHandle;
 
 #include "VulkanBackend.hpp"
 #include "Crc32.hpp"
+#include "VramPolicy.hpp"
 #include "VulkanKernelSPIRV.hpp"
 #include "FailCluster.hpp"
 
@@ -446,6 +447,9 @@ std::vector<BackendDeviceInfo> enumerate() {
 			info.name = props.deviceName;
 			info.vendor = vendorName(props.vendorID);
 			info.globalMem = deviceLocalBytes(mem);
+			/** Vulkan has no free-memory query, the map plans over the
+			 * heap size and the run reserves the headroom itself */
+			info.freeMem = 0;
 			info.isGpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
 					|| props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 			info.kind = BACKEND_VULKAN;
@@ -634,7 +638,22 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	// all at once up front.
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	unsigned long long chunkLimit = totalMem / (chunkBytes - 1);
+	/**
+	 * Budget over the device-local heap: Vulkan has no free-memory
+	 * query, so the run reserves the common headroom (total/8, minimum
+	 * 256 MB, see VramPolicy.hpp) for the desktop and the driver - the
+	 * earlier plan claimed the whole heap and the WDDM driver evicted
+	 * the chunks around instead. Whole chunks only: the
+	 * (chunkBytes - 1) trick could plan one chunk more than fits.
+	 */
+	unsigned long long headroom = vramHeadroomBytes(totalMem);
+	unsigned long long allocMem = totalMem > headroom ? totalMem - headroom : 0;
+	unsigned long long chunkLimit = allocMem / chunkBytes;
+	out << "VRAM: " << totalMem / (1024ull * 1024ull)
+			<< " MB device-local heap, " << headroom / (1024ull * 1024ull)
+			<< " MB headroom reserved (Vulkan reports no free memory), "
+			<< "filling " << allocMem / (1024ull * 1024ull) << " MB"
+			<< std::endl;
 	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
 		chunkLimit = (unsigned long long) maxChunks;
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
