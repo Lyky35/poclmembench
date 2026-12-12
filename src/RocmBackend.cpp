@@ -39,6 +39,7 @@
 
 #include "RocmBackend.hpp"
 #include "Crc32.hpp"
+#include "FailCluster.hpp"
 
 namespace {
 
@@ -70,6 +71,15 @@ typedef hipError_t (*PFN_hipEventElapsedTime)(float *, void *, void *);
 typedef hipError_t (*PFN_hipEventDestroy)(void *);
 typedef const char * (*PFN_hipGetErrorString)(hipError_t);
 
+/** hipPointerGetAttribute reads the attributes of an allocated pointer.
+ * The hipPointer_attribute enum is explicitly numbered since HIP
+ * introduced the API (hip_runtime_api.h): RANGE_START_ADDR = 11,
+ * RANGE_SIZE = 12. Optional: runtimes without the export skip the
+ * address ranges and the VRAM diagnostics cluster by MB offsets. */
+const int HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR = 11;
+const int HIP_POINTER_ATTRIBUTE_RANGE_SIZE = 12;
+typedef hipError_t (*PFN_hipPointerGetAttribute)(void *, int, void *);
+
 /** hipMemcpyKind values for the host/device copies */
 const int HIP_MEMCPY_HTOH = 1;
 const int HIP_MEMCPY_DTOH = 2;
@@ -98,6 +108,8 @@ struct HipApi {
 	PFN_hipEventElapsedTime hipEventElapsedTime;
 	PFN_hipEventDestroy hipEventDestroy;
 	PFN_hipGetErrorString hipGetErrorString;
+	/** optional: allocation address ranges for the VRAM diagnostics */
+	PFN_hipPointerGetAttribute hipPointerGetAttribute;
 
 	HipApi() :
 #ifdef _WIN32
@@ -112,7 +124,7 @@ struct HipApi {
 			hipStreamDestroy(NULL),
 			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
 			hipEventElapsedTime(NULL), hipEventDestroy(NULL),
-			hipGetErrorString(NULL) {
+			hipGetErrorString(NULL), hipPointerGetAttribute(NULL) {
 	}
 
 	void *symbol(const char *name) const {
@@ -161,6 +173,9 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 				symbol("hipEventElapsedTime");
 		hipEventDestroy = (PFN_hipEventDestroy) symbol("hipEventDestroy");
 		hipGetErrorString = (PFN_hipGetErrorString) symbol("hipGetErrorString");
+		// optional: VRAM diagnostics - allocation address ranges
+		hipPointerGetAttribute = (PFN_hipPointerGetAttribute) symbol(
+				"hipPointerGetAttribute");
 #undef HIP_GET
 		if (!hipGetDeviceCount || !hipDeviceGetName || !hipMemGetInfo
 				|| !hipMalloc
@@ -294,6 +309,11 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	if (headroom < 128ull * 1024 * 1024)
 		headroom = 128ull * 1024 * 1024;
 	std::vector<void *> buffers((size_t) capacity, NULL);
+	/** address range of every chunk allocation (0,0 = unknown), for the
+	 * VRAM diagnostics: chunk lines carry it, failing chunks get
+	 * clustered by it */
+	std::vector<failcluster::Range> addrRanges((size_t) capacity,
+			failcluster::Range(0, 0));
 	std::atomic<size_t> nextChunk(0);
 	std::atomic<bool> exhausted(false);
 	std::atomic<size_t> allocatedChunks(0);
@@ -330,6 +350,8 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	/** allocation problems are only reported once, the stress test retries
 	 * the missing chunks on every pass and must not flood the log */
 	std::atomic<bool> allocWarned(false);
+	/** address ranges of the failing chunks, clustered at the end */
+	std::vector<failcluster::Range> failRanges;
 
 	// host pattern for the H2D fallback fill, built once up front so the
 	// parallel workers never touch it concurrently
@@ -429,6 +451,23 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		}
 		buffers[b] = p;
 		allocatedChunks++;
+		/** the device address range of the allocation, for the VRAM
+		 * diagnostics; the pointer itself is the fallback */
+		if (g_hip.hipPointerGetAttribute) {
+			uint64_t start = 0, size = 0;
+			if (g_hip.hipPointerGetAttribute(&start,
+					HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR, p) == 0
+					&& g_hip.hipPointerGetAttribute(&size,
+							HIP_POINTER_ATTRIBUTE_RANGE_SIZE, p) == 0
+					&& size > 0)
+				addrRanges[b] = failcluster::Range(
+						(unsigned long long) start,
+						(unsigned long long) (start + size));
+		}
+		if (addrRanges[b].second == 0)
+			addrRanges[b] = failcluster::Range(
+					(unsigned long long) (uintptr_t) p,
+					(unsigned long long) ((uintptr_t) p + chunkBytes));
 		*outPtr = p;
 		return true;
 	};
@@ -570,6 +609,13 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				else
 					out << "n/a ";
 				out << "crc:" << toHex(crc) << " ";
+				/** the device address range of this chunk: the VRAM
+				 * diagnostics correlate failing chunks with the
+				 * address space they live in */
+				if (addrRanges[b].second != 0)
+					out << "addr:0x" << std::hex << addrRanges[b].first
+							<< "-0x" << addrRanges[b].second << std::dec
+							<< " ";
 				if (!timingOk)
 					out << "error:" << hipError(err) << " ";
 				else if (!readOk)
@@ -583,8 +629,13 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
-			if (!ok)
+			if (!ok) {
 				failedChunks++;
+				if (addrRanges[b].second != 0) {
+					std::lock_guard<std::mutex> lk(outMutex);
+					failRanges.push_back(addrRanges[b]);
+				}
+			}
 
 			if (observer) {
 				ChunkResult done;
@@ -667,6 +718,12 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	for (size_t i = 0; i < buffers.size(); i++)
 		if (buffers[i] != NULL)
 			g_hip.hipFree(buffers[i]);
+
+	// VRAM diagnostics: cluster the failing chunks by their address range
+	if (failedChunks.load() > 0 && !failRanges.empty()) {
+		std::lock_guard<std::mutex> lk(outMutex);
+		failcluster::report(out, failcluster::merge(failRanges), "", true);
+	}
 
 	if (stopped.load()) {
 		if (stress)

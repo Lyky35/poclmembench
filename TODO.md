@@ -61,10 +61,37 @@ Working list, top to bottom. Commit + push after each completed step.
 ## 5. Memory address space / VRAM stick diagnostics (investigate + implement
      what the hardware/driver exposes)
 
-- [ ] per-chunk address space information in the log (device address range
+- [x] per-chunk address space information in the log (device address range
       of each chunk, per backend where available)
-- [ ] cluster failing chunks by address range - hint at which VRAM region /
+- [x] cluster failing chunks by address range - hint at which VRAM region /
       stick is failing (or passing)
-- [ ] investigate per-VRAM-module information (hwinfo-style per-module temps
+- [x] investigate per-VRAM-module information (hwinfo-style per-module temps
       on GDDR6/7 cards, NVML memory temps, ROCm agent info, Vulkan) and
       include it where a backend provides it
+
+  Implementation: shared `include/FailCluster.hpp` merges overlapping/touching
+  failing ranges and prints the clusters with a hint (errors in one region ->
+  that part of the VRAM; errors spread over all regions -> failing
+  stick/channel, memory being interleaved across the channels, or heat/driver).
+  CUDA: optional `cuMemGetAddressRange` (`_v2` export first) gives every chunk
+  its device address range; chunk lines carry `addr:0x...`, failing chunks are
+  clustered by address. Also logs memory clock + bus width (device attributes
+  36/37) and NVML diagnostics from nvml.dll at start and end (GPU die temp,
+  memory throttle threshold; `nvmlDeviceGetTemperatureV` first, old export as
+  fallback; fully optional). ROCm: optional `hipPointerGetAttribute`
+  (RANGE_START_ADDR=11 / RANGE_SIZE=12, explicitly numbered since the API was
+  introduced) fills the same lines + clustering; skipped the memory clock/bus
+  width because `hipDeviceAttribute_t` is auto-numbered and shifts across ROCm
+  versions (and `hipDeviceProp_t` is layout-unstable, already documented).
+  Vulkan: memory heaps + types logged (sizes/flags from the already-queried
+  memory properties); `VK_KHR_buffer_device_address` enabled when present and
+  `vkGetBufferDeviceAddress` resolved per device -> per-buffer GPU addresses
+  on chunk lines and in clustering; drivers that advertise the extension
+  without dispatching it (seen on llvmpipe) fall back to MB-offset clustering.
+  OpenCL: no device address API in the spec -> MB-range clustering only.
+  Per-VRAM-module sensors (hwinfo-style per GDDR module temps): no public API
+  exists on any of the four vendors' userspace stacks (NVIDIA exposes die temp
+  + memory throttle threshold via NVML, not per-module; AMD/Intel expose agent
+  info without module granularity; Vulkan has no memory sensors at all), so
+  that part stays a driver-internal/firmware question - noted, nothing to
+  implement.

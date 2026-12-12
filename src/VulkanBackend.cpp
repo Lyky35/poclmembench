@@ -41,6 +41,7 @@ typedef void *ModuleHandle;
 #include "VulkanBackend.hpp"
 #include "Crc32.hpp"
 #include "VulkanKernelSPIRV.hpp"
+#include "FailCluster.hpp"
 
 namespace {
 
@@ -99,6 +100,12 @@ struct VkApi {
 	PFN_vkGetQueryPoolResults vkGetQueryPoolResults;
 	PFN_vkMapMemory vkMapMemory;
 	PFN_vkUnmapMemory vkUnmapMemory;
+	PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties;
+	PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
+	/** resolved through vkGetDeviceProcAddr when the device exposes
+	 * VK_KHR_buffer_device_address, NULL otherwise: the GPU address of
+	 * every chunk buffer, used by the VRAM diagnostics */
+	PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress;
 
 	VkApi() :
 			module(NULL), vkCreateInstance(NULL), vkDestroyInstance(NULL),
@@ -126,7 +133,8 @@ struct VkApi {
 					NULL), vkCmdPipelineBarrier(NULL), vkCmdWriteTimestamp(
 					NULL), vkCreateQueryPool(NULL), vkDestroyQueryPool(NULL),
 			vkGetQueryPoolResults(NULL), vkMapMemory(NULL), vkUnmapMemory(
-					NULL) {
+					NULL), vkEnumerateDeviceExtensionProperties(NULL),
+			vkGetDeviceProcAddr(NULL), vkGetBufferDeviceAddress(NULL) {
 	}
 
 	void unload() {
@@ -225,6 +233,10 @@ private:
 		LOADVK(vkGetQueryPoolResults)
 		LOADVK(vkMapMemory)
 		LOADVK(vkUnmapMemory)
+		/** core 1.0 functions every loader exports; vkGetBufferDeviceAddress
+		 * is an extension entry point and is resolved per device later */
+		LOADVK(vkEnumerateDeviceExtensionProperties)
+		LOADVK(vkGetDeviceProcAddr)
 	}
 #undef LOADVK
 };
@@ -327,6 +339,9 @@ struct VulkanSession {
 	VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
 	VkQueryPool queryPool = VK_NULL_HANDLE; /** NULL when no timestamp support */
 	std::vector<VkBuffer> buffers;
+	/** GPU address of every chunk buffer (0 = unknown), parallel to
+	 * buffers, for the VRAM diagnostics */
+	std::vector<uint64_t> bufAddrs;
 	/** slab suballocation: the chunk buffers are bound at offsets inside
 	 * larger device memory slabs, so a driver memory allocation (which
 	 * costs milliseconds on Windows) is paid once per slab - four chunks -
@@ -486,6 +501,68 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	g_vk.vkGetPhysicalDeviceMemoryProperties(s.physical, &memProps);
 	const unsigned long long totalMem = deviceLocalBytes(memProps);
 
+	// memory geometry for the VRAM diagnostics: the heaps are the
+	// physical memory pools of the device and the types are the
+	// property combinations chunk buffers can be bound with (the
+	// "chunk memory" line below shows which type/heap actually got
+	// used)
+	{
+		std::ostringstream heaps;
+		heaps << "memory heaps:";
+		for (uint32_t h = 0; h < memProps.memoryHeapCount; h++)
+			heaps << " " << h << ": " << std::fixed << std::setprecision(2)
+					<< (double) memProps.memoryHeaps[h].size
+							/ (1024.0 * 1024.0 * 1024.0) << " GB"
+					<< (memProps.memoryHeaps[h].flags
+							& VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
+							? " (device-local)" : "");
+		out << heaps.str() << std::endl;
+		std::ostringstream types;
+		types << "memory types:";
+		for (uint32_t t = 0; t < memProps.memoryTypeCount; t++) {
+			const VkMemoryPropertyFlags fl =
+					memProps.memoryTypes[t].propertyFlags;
+			types << " " << t << ": heap "
+					<< memProps.memoryTypes[t].heapIndex << " ("
+					<< (fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+							? "device-local" : "host")
+					<< (fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+							? ", host-visible" : "")
+					<< (fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+							? ", host-coherent" : "")
+					<< (fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+							? ", host-cached" : "")
+					<< (fl & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+							? ", lazily-allocated" : "")
+					<< ")";
+		}
+		out << types.str() << std::endl;
+	}
+
+	// VK_KHR_buffer_device_address: the GPU address of every chunk
+	// buffer, so the VRAM diagnostics can cluster failing chunks by
+	// their address space instead of by MB offsets. The probe result
+	// is only the advertisement - the function is resolved from the
+	// device below, and some drivers (software devices) advertise the
+	// extension without dispatching it, so the final state decides.
+	bool haveBufAddr = false;
+	{
+		uint32_t extCount = 0;
+		g_vk.vkEnumerateDeviceExtensionProperties(s.physical, NULL,
+				&extCount, NULL);
+		if (extCount > 0) {
+			std::vector<VkExtensionProperties> exts(extCount);
+			if (g_vk.vkEnumerateDeviceExtensionProperties(s.physical, NULL,
+					&extCount, exts.data()) == VK_SUCCESS) {
+				for (uint32_t e = 0; e < extCount; e++)
+					if (strcmp(exts[e].extensionName,
+							VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)
+							== 0)
+						haveBufAddr = true;
+			}
+		}
+	}
+
 	// --------------------------------------------- queue family + logical device
 	uint32_t familyCount = 0;
 	g_vk.vkGetPhysicalDeviceQueueFamilyProperties(s.physical, &familyCount,
@@ -582,12 +659,32 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	dc.queueCreateInfoCount = 1;
 	dc.pQueueCreateInfos = &qc;
+	/** enable VK_KHR_buffer_device_address when the device has it, so
+	 * vkGetBufferDeviceAddress can be resolved below */
+	const char *enabledExts[1] = {
+			VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME };
+	dc.enabledExtensionCount = haveBufAddr ? 1 : 0;
+	dc.ppEnabledExtensionNames = haveBufAddr ? enabledExts : NULL;
 	r = g_vk.vkCreateDevice(s.physical, &dc, NULL, &s.device);
 	if (r != VK_SUCCESS) {
 		out << "FAILED (vkCreateDevice, vk result " << r << ")" << std::endl;
 		s.release();
 		return 1;
 	}
+	if (haveBufAddr) {
+		g_vk.vkGetBufferDeviceAddress =
+				(PFN_vkGetBufferDeviceAddress) g_vk.vkGetDeviceProcAddr(
+						s.device, "vkGetBufferDeviceAddress");
+		if (!g_vk.vkGetBufferDeviceAddress) {
+			/** advertised but not dispatchable (seen on software
+			 * devices): cluster by MB offsets instead */
+			haveBufAddr = false;
+		}
+	}
+	if (!haveBufAddr)
+		out << "buffer device addresses: VK_KHR_buffer_device_address not"
+				" available, the VRAM diagnostics cluster by MB offsets"
+				<< std::endl;
 	std::vector<VkQueue> workerQueues(queueWant);
 	for (uint32_t q = 0; q < queueWant; q++)
 		g_vk.vkGetDeviceQueue(s.device, s.queueFamily, q, &workerQueues[q]);
@@ -963,10 +1060,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	/** allocation problems are only reported once, the stress test retries
 	 * the missing chunks on every pass and must not flood the log */
 	std::atomic<bool> allocWarned(false);
+	/** address ranges of the failing chunks, clustered at the end */
+	std::vector<failcluster::Range> failRanges;
 	const size_t chunkCount = (size_t) chunkLimit;
 	// one slot per chunk up front: every worker fills its own slots, so
 	// the vector never reallocates while the workers run
 	s.buffers.assign(chunkCount, VK_NULL_HANDLE);
+	s.bufAddrs.assign(chunkCount, 0);
 
 	auto runRange = [&](size_t begin, size_t end, int t) {
 		WorkerCtx w;
@@ -1131,6 +1231,19 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			if (fresh) {
 				s.buffers[b] = buffer;
 				allocatedChunks++;
+				/** GPU address of the fresh buffer, for the VRAM
+				 * diagnostics (0 = unavailable) */
+				if (g_vk.vkGetBufferDeviceAddress) {
+					VkBufferDeviceAddressInfo bai;
+					memset(&bai, 0, sizeof(bai));
+					bai.sType =
+							VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+					bai.buffer = buffer;
+					const uint64_t addr = g_vk
+							.vkGetBufferDeviceAddress(s.device, &bai);
+					if (addr != 0)
+						s.bufAddrs[b] = addr;
+				}
 			}
 			w.curBuf = b;
 
@@ -1297,6 +1410,12 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 							<< (double) mSIZE * (double) repeats / hostMsTotal
 									/ pow(2, 20) << " GByte/s) ";
 				out << "crc:" << toHex(crc) << " ";
+				/** the GPU address range of this chunk when the buffer
+				 * device address extension is available */
+				if (s.bufAddrs[b] != 0)
+					out << "addr:0x" << std::hex << s.bufAddrs[b] << "-0x"
+							<< (s.bufAddrs[b] + chunkBytes) << std::dec
+							<< " ";
 				if (!timingOk)
 					out << "error:vk result " << err << " ";
 				else if (!readOk)
@@ -1310,8 +1429,22 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
-			if (!ok)
+			if (!ok) {
 				failedChunks++;
+				/** collect the failing range: the GPU address when the
+				 * buffer device address extension is available, else
+				 * the MB offsets */
+				std::lock_guard<std::mutex> lk(outMutex);
+				if (g_vk.vkGetBufferDeviceAddress && s.bufAddrs[b] != 0)
+					failRanges.push_back(failcluster::Range(
+							(unsigned long long) s.bufAddrs[b],
+							(unsigned long long) (s.bufAddrs[b]
+									+ chunkBytes)));
+				else if (!g_vk.vkGetBufferDeviceAddress)
+					failRanges.push_back(failcluster::Range(
+							(unsigned long long) memStart,
+							(unsigned long long) (memStart + chunkMB)));
+			}
 
 			if (observer) {
 				ChunkResult done;
@@ -1387,6 +1520,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			<< std::fixed << std::setprecision(2) << (double)
 				(allocatedChunks.load() * chunkBytes)
 				/ (1024.0 * 1024.0 * 1024.0) << " GB" << std::endl;
+
+	// VRAM diagnostics: cluster the failing chunks by address (or by MB
+	// offsets when the device has no buffer device addresses)
+	if (failedChunks.load() > 0 && !failRanges.empty()) {
+		std::lock_guard<std::mutex> lk(outMutex);
+		if (g_vk.vkGetBufferDeviceAddress)
+			failcluster::report(out, failcluster::merge(failRanges), "",
+					true);
+		else
+			failcluster::report(out, failcluster::merge(failRanges), "MB",
+					false);
+	}
 
 	s.release();
 

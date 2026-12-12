@@ -23,6 +23,7 @@
 #include "CudaBackend.hpp"
 #include "Crc32.hpp"
 #include "CudaKernelPTX.hpp"
+#include "FailCluster.hpp"
 
 namespace {
 
@@ -64,6 +65,9 @@ typedef const char * (*PFN_cuGetErrorString)(CUresult);
 typedef CUresult (*PFN_cuDriverGetVersion)(int *);
 typedef CUresult (*PFN_cuDeviceGetAttribute)(int *, int, CUdevice);
 typedef CUresult (*PFN_cuCtxSynchronize)(void);
+/** allocation address ranges for the VRAM diagnostics (optional) */
+typedef CUresult (*PFN_cuMemGetAddressRange)(CUdeviceptr *, size_t *,
+		CUdeviceptr);
 
 /** the first export that exists. Functions whose signature changed for
  * 64 bit Windows got a _v2 suffix in CUDA 4.0; the plain names are the
@@ -114,6 +118,8 @@ struct CudaApi {
 	PFN_cuDeviceGetAttribute cuDeviceGetAttribute;
 	/** optional; NULL skips the kernel validation launch */
 	PFN_cuCtxSynchronize cuCtxSynchronize;
+	/** optional: allocation address ranges for the VRAM diagnostics */
+	PFN_cuMemGetAddressRange cuMemGetAddressRange;
 
 	CudaApi() :
 			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
@@ -126,7 +132,8 @@ struct CudaApi {
 			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL),
 		cuCtxPushCurrent(NULL), cuCtxPopCurrent(NULL),
 		cuGetErrorString(NULL), cuDriverGetVersion(NULL),
-		cuDeviceGetAttribute(NULL), cuCtxSynchronize(NULL) {
+		cuDeviceGetAttribute(NULL), cuCtxSynchronize(NULL),
+		cuMemGetAddressRange(NULL) {
 	}
 
 	bool load() {
@@ -187,6 +194,9 @@ struct CudaApi {
 		// optional: kernel validation launch
 		cuCtxSynchronize = (PFN_cuCtxSynchronize) loadSym(dll,
 				"cuCtxSynchronize");
+		// optional: VRAM diagnostics - allocation address ranges
+		cuMemGetAddressRange = (PFN_cuMemGetAddressRange) loadSym(dll,
+				"cuMemGetAddressRange_v2", "cuMemGetAddressRange");
 		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
 				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
 				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
@@ -203,6 +213,147 @@ struct CudaApi {
 };
 
 CudaApi g_cuda;
+
+// ------------------------------------------------------- NVML (optional)
+/**
+ * NVIDIA Management Library - the driver companion for temperature and
+ * health queries. Loaded dynamically from nvml.dll, fully optional: no
+ * dll, no init or no support -> the memory sensor lines are skipped.
+ * The public NVML API exposes the GPU die temperature and the memory
+ * throttle thresholds, not per VRAM module sensors - those stay internal
+ * to the driver and the board firmware (hwinfo-style per module temps
+ * have no public API on any vendor).
+ */
+typedef struct nvmlDeviceSt *nvmlDevice;
+
+/** nvmlTemperature_v1_t: struct version, sensor, temperature in C */
+struct NvmlTemperature {
+	unsigned version;
+	int sensorType;
+	int temperature;
+};
+
+struct NvmlApi {
+	HMODULE dll;
+	int (*nvmlInit)(void);
+	int (*nvmlDeviceGetCount)(unsigned *);
+	int (*nvmlDeviceGetHandleByIndex)(unsigned, nvmlDevice *);
+	int (*nvmlDeviceGetName)(nvmlDevice, char *, unsigned);
+	/** nvmlDeviceGetTemperatureV (new) / nvmlDeviceGetTemperature (old) */
+	int (*nvmlGetTemperatureV)(nvmlDevice, NvmlTemperature *);
+	int (*nvmlGetTemperature)(nvmlDevice, int, unsigned *);
+	int (*nvmlGetTemperatureThreshold)(nvmlDevice, int, unsigned *);
+
+	NvmlApi() :
+			dll(NULL), nvmlInit(NULL), nvmlDeviceGetCount(NULL),
+			nvmlDeviceGetHandleByIndex(NULL), nvmlDeviceGetName(NULL),
+			nvmlGetTemperatureV(NULL), nvmlGetTemperature(NULL),
+			nvmlGetTemperatureThreshold(NULL) {
+	}
+
+	bool load() {
+		if (dll)
+			return true;
+		dll = LoadLibraryA("nvml.dll");
+		if (!dll)
+			return false;
+		// _v2 first: recent nvml.dll may have dropped the plain exports
+		nvmlInit = (int (*)(void)) (void *) loadSym(dll, "nvmlInit_v2",
+				"nvmlInit");
+		nvmlDeviceGetCount = (int (*)(unsigned *)) (void *) loadSym(dll,
+				"nvmlDeviceGetCount_v2", "nvmlDeviceGetCount");
+		nvmlDeviceGetHandleByIndex = (int (*)(unsigned, nvmlDevice *))
+				(void *) loadSym(dll, "nvmlDeviceGetHandleByIndex_v2",
+						"nvmlDeviceGetHandleByIndex");
+		nvmlDeviceGetName = (int (*)(nvmlDevice, char *, unsigned)) (void *)
+				loadSym(dll, "nvmlDeviceGetName");
+		/** the V variant is the current one, the plain name the old
+		 * export - both take the same arguments on the wire */
+		nvmlGetTemperatureV = (int (*)(nvmlDevice, NvmlTemperature *))
+				(void *) loadSym(dll, "nvmlDeviceGetTemperatureV");
+		nvmlGetTemperature = (int (*)(nvmlDevice, int, unsigned *)) (void *)
+				loadSym(dll, "nvmlDeviceGetTemperature");
+		nvmlGetTemperatureThreshold = (int (*)(nvmlDevice, int, unsigned *))
+				(void *) loadSym(dll, "nvmlDeviceGetTemperatureThreshold");
+		return nvmlInit && nvmlDeviceGetCount
+				&& nvmlDeviceGetHandleByIndex;
+	}
+};
+
+NvmlApi g_nvml;
+/** 0 = not tried yet, 1 = ready, 2 = unavailable (never retry) */
+int g_nvmlState = 0;
+
+bool nvmlReady() {
+	if (g_nvmlState == 1)
+		return true;
+	if (g_nvmlState == 2)
+		return false;
+	g_nvmlState = 2;
+	if (!g_nvml.load())
+		return false;
+	if (g_nvml.nvmlInit() == 0)
+		g_nvmlState = 1;
+	return g_nvmlState == 1;
+}
+
+/**
+ * One NVML reading for the log: GPU die temperature and the memory
+ * throttle threshold (NVML_TEMPERATURE_THRESHOLD_MEM_MAX, the temperature
+ * at which the driver starts throttling for the VRAM). deviceIdx is the
+ * CUDA device index - NVML enumerates by PCI bus order, the name line
+ * shows which GPU the reading belongs to.
+ */
+void nvmlReport(std::ostream &out, int deviceIdx, const char *when) {
+	if (!nvmlReady()) {
+		out << "memory sensors: NVML unavailable (nvml.dll not loaded)"
+				<< std::endl;
+		return;
+	}
+	nvmlDevice dev = NULL;
+	if (g_nvml.nvmlDeviceGetHandleByIndex((unsigned) deviceIdx, &dev) != 0
+			|| dev == NULL) {
+		out << "memory sensors: NVML device " << deviceIdx
+				<< " not available" << std::endl;
+		return;
+	}
+	char name[128];
+	memset(name, 0, sizeof(name));
+	if (g_nvml.nvmlDeviceGetName)
+		g_nvml.nvmlDeviceGetName(dev, name, sizeof(name));
+	int dieTemp = -1;
+	if (g_nvml.nvmlGetTemperatureV) {
+		NvmlTemperature t;
+		memset(&t, 0, sizeof(t));
+		t.version = (unsigned) (sizeof(t) | (1u << 24));
+		t.sensorType = 0; /** NVML_TEMPERATURE_GPU */
+		if (g_nvml.nvmlGetTemperatureV(dev, &t) == 0)
+			dieTemp = t.temperature;
+	} else if (g_nvml.nvmlGetTemperature) {
+		unsigned t = 0;
+		if (g_nvml.nvmlGetTemperature(dev, 0, &t) == 0)
+			dieTemp = (int) t;
+	}
+	unsigned memMax = 0;
+	bool haveMemMax = false;
+	/** NVML_TEMPERATURE_THRESHOLD_MEM_MAX = 2 */
+	if (g_nvml.nvmlGetTemperatureThreshold
+			&& g_nvml.nvmlGetTemperatureThreshold(dev, 2, &memMax) == 0)
+		haveMemMax = true;
+	out << "memory sensors (" << when << ", NVML";
+	if (name[0] != '\0')
+		out << ", " << name;
+	out << "): ";
+	if (dieTemp >= 0)
+		out << "GPU die " << dieTemp << " C";
+	else
+		out << "GPU die n/a";
+	if (haveMemMax)
+		out << ", memory throttle threshold " << memMax << " C";
+	else
+		out << ", memory throttle threshold n/a";
+	out << std::endl;
+}
 
 /** value written by the fill kernel, 125 = 0x7D per byte of the int4 */
 const int FILL_VALUE = 125;
@@ -330,6 +481,19 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			<< (totalMem / (1024ull * 1024ull)) << " MB, driver API "
 			<< driverVersion << std::endl;
 
+	// memory geometry for the VRAM diagnostics: clock and bus width tell
+	// the theoretical bandwidth the fill speed is compared against
+	int memClockKhz = 0, busWidth = 0;
+	if (g_cuda.cuDeviceGetAttribute) {
+		// CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE / GLOBAL_MEMORY_BUS_WIDTH
+		g_cuda.cuDeviceGetAttribute(&memClockKhz, 36, dev);
+		g_cuda.cuDeviceGetAttribute(&busWidth, 37, dev);
+	}
+	if (memClockKhz > 0 && busWidth > 0)
+		out << "memory: clock " << memClockKhz / 1000 << " MHz, bus width "
+				<< busWidth << " bit" << std::endl;
+	nvmlReport(out, deviceIdx, "at start");
+
 	CUcontext ctx = NULL;
 	if (g_cuda.cuCtxCreate(&ctx, 0, dev) != 0) {
 		out << "FAILED (cuCtxCreate)" << std::endl;
@@ -439,10 +603,30 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
 	std::vector<CUdeviceptr> buffers;
+	/** address range of every chunk allocation, for the VRAM diagnostics
+	 * (chunk lines carry it, failing chunks get clustered by it) */
+	std::vector<failcluster::Range> addrRanges;
 	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
 		CUdeviceptr p = 0;
 		if (g_cuda.cuMemAlloc(&p, (size_t) chunkBytes) == 0) {
 			buffers.push_back(p);
+			/** the driver knows the exact allocation range; fall back to
+			 * the pointer itself, which is the allocation base for our
+			 * own cuMemAlloc results */
+			CUdeviceptr base = p;
+			size_t rangeSize = (size_t) chunkBytes;
+			if (g_cuda.cuMemGetAddressRange) {
+				CUdeviceptr rbase = 0;
+				size_t rsize = 0;
+				if (g_cuda.cuMemGetAddressRange(&rbase, &rsize, p) == 0) {
+					base = rbase;
+					rangeSize = rsize;
+				}
+			}
+			addrRanges.push_back(failcluster::Range(
+					(unsigned long long) base,
+					(unsigned long long) ((unsigned long long) base
+							+ rangeSize)));
 		} else {
 			out << "Problem !!! allocation failed after " << buffers.size()
 					<< " chunk(s)" << std::endl;
@@ -486,6 +670,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
 	std::mutex outMutex;
+	/** address ranges of the failing chunks, clustered at the end */
+	std::vector<failcluster::Range> failRanges;
 
 	auto runRange = [&](size_t begin, size_t end) {
 		// the context must be current on every thread that launches;
@@ -609,6 +795,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				else
 					out << "n/a ";
 				out << "crc:" << toHex(crc) << " ";
+				/** the device address range of this chunk: the VRAM
+				 * diagnostics correlate failing chunks with the
+				 * address space they live in */
+				if (b < addrRanges.size())
+					out << "addr:0x" << std::hex << addrRanges[b].first
+							<< "-0x" << addrRanges[b].second << std::dec
+							<< " ";
 				if (!timingOk)
 					out << "error:cu result " << err << " ";
 				else if (!readOk)
@@ -622,8 +815,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
-			if (!ok)
+			if (!ok) {
 				failedChunks++;
+				if (b < addrRanges.size()) {
+					std::lock_guard<std::mutex> lk(outMutex);
+					failRanges.push_back(addrRanges[b]);
+				}
+			}
 
 			if (observer) {
 				ChunkResult done;
@@ -708,6 +906,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		g_cuda.cuMemFree(buffers[b]);
 	g_cuda.cuModuleUnload(module);
 	g_cuda.cuCtxDestroy(ctx);
+
+	// VRAM diagnostics: cluster the failing chunks by their address
+	// range, then one last NVML reading (the stress test can push the
+	// memory temperature up, the two readings show that)
+	if (failedChunks.load() > 0 && !failRanges.empty()) {
+		std::lock_guard<std::mutex> lk(outMutex);
+		failcluster::report(out, failcluster::merge(failRanges), "", true);
+	}
+	nvmlReport(out, deviceIdx, "at end");
 
 	if (stopped) {
 		if (stress)

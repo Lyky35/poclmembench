@@ -14,6 +14,7 @@
 #include <vector>
 #include "OclEngine.hpp"
 #include "Crc32.hpp"
+#include "FailCluster.hpp"
 
 namespace {
 
@@ -231,6 +232,9 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
 	std::mutex outMutex;
+	/** MB ranges of the failing chunks, clustered at the end (OpenCL has
+	 * no device address API, the other backends cluster by address) */
+	std::vector<failcluster::Range> failRanges;
 
 	auto runRange = [&](size_t begin, size_t end) {
 		// per worker kernel clone and readback buffer
@@ -373,6 +377,12 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 
 			if (!chk.ok()) {
 				failedChunks++;
+				/** the MB range of the failing chunk, clustered at the
+				 * end of the run */
+				std::lock_guard<std::mutex> lk(outMutex);
+				failRanges.push_back(failcluster::Range(
+						(unsigned long long) memStart,
+						(unsigned long long) (memStart + size)));
 			}
 
 			if (chunkObserver) {
@@ -443,6 +453,14 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 
 	if (failedChunks > 0)
 		checksFailed = true;
+
+	// VRAM diagnostics: cluster the failing chunks by their MB range
+	// (OpenCL exposes no device addresses)
+	if (failedChunks > 0 && !failRanges.empty()) {
+		std::lock_guard<std::mutex> lk(outMutex);
+		failcluster::report(out, failcluster::merge(failRanges), "MB",
+				false);
+	}
 
 	if (stopped) {
 		if (stress)
