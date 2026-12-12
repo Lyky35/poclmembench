@@ -9,8 +9,11 @@
  * Uses the CUDA driver API which is loaded dynamically from nvcuda.dll at
  * runtime, so the binary has no link time dependency on any CUDA toolkit.
  * The fill kernel is embedded as PTX text (see src/CudaKernelPTX.hpp) and
- * JIT compiled by the driver - requires an NVIDIA Turing or newer GPU and a
- * driver from the CUDA 13.x era or newer.
+ * JIT compiled by the driver - the compat variant (sm_50 target, PTX ISA
+ * 6.4) loads on every NVIDIA GPU from Maxwell onwards with drivers from
+ * the CUDA 9.2 era or newer; unusual cards (e.g. the CMP 170HX on patched
+ * data center drivers) are identified in the log by name, compute
+ * capability and driver version.
  */
 namespace cudaBackend {
 
@@ -19,6 +22,9 @@ bool compiledIn();
 
 /** true when nvcuda.dll loads and at least one CUDA device is present */
 bool available();
+
+/** why available() is false, for the log; empty when it is true */
+std::string unavailableReason();
 
 /** all CUDA devices, empty when unavailable */
 std::vector<BackendDeviceInfo> enumerate();

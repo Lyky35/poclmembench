@@ -56,6 +56,7 @@ static const int WINDOW_H = 580;
 #define WM_APP_CHUNKSTART (WM_APP + 4) /** chunk started, wParam = chunk index, LPARAM = new ChunkResult* */
 #define WM_APP_CHUNKDONE  (WM_APP + 5) /** chunk verified, wParam = index, LPARAM = new ChunkResult* */
 #define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm, bit2 = Vulkan available */
+#define WM_APP_BACKENDNOTE (WM_APP + 7) /** backend probe note, LPARAM = new std::string* */
 
 // VRAM chunk grid geometry (client coordinates)
 #define GRID_X    12
@@ -675,6 +676,17 @@ static DWORD WINAPI enumThread(LPVOID param) {
 	int flags = 0;
 	if (cudaBackend::available())
 		flags |= 1;
+	else {
+		// say why the CUDA radio stays disabled, so an unusual card
+		// (e.g. a CMP 170HX on a patched driver) is diagnosable from
+		// the log instead of just showing a greyed out button
+		std::string why = cudaBackend::unavailableReason();
+		if (!why.empty()) {
+			std::string *note =
+					new std::string("CUDA backend unavailable: " + why);
+			PostMessageA(g_main, WM_APP_BACKENDNOTE, 0, (LPARAM) note);
+		}
+	}
 	if (rocmBackend::available())
 		flags |= 2;
 	if (vulkanBackend::available())
@@ -1085,6 +1097,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		EnableWindow(g_runButton, TRUE);
 		setStatus(wParam == 0 ? "RESULT: OK"
 				: wParam == 2 ? "RESULT: stopped" : "RESULT: FAILED");
+		return 0;
+	}
+
+	case WM_APP_BACKENDNOTE: {
+		std::unique_ptr<std::string> note((std::string *) lParam);
+		appendLog(*note);
 		return 0;
 	}
 

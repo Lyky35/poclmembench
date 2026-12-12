@@ -59,6 +59,8 @@ typedef CUresult (*PFN_cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
 typedef CUresult (*PFN_cuCtxPushCurrent)(CUcontext);
 typedef CUresult (*PFN_cuCtxPopCurrent)(CUcontext *);
 typedef const char * (*PFN_cuGetErrorString)(CUresult);
+typedef CUresult (*PFN_cuDriverGetVersion)(int *);
+typedef CUresult (*PFN_cuDeviceGetAttribute)(int *, int, CUdevice);
 typedef CUresult (*PFN_cuLaunchKernel)(CUfunction, unsigned, unsigned,
 		unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **,
 		void **);
@@ -90,6 +92,9 @@ struct CudaApi {
 	PFN_cuCtxPushCurrent cuCtxPushCurrent;
 	PFN_cuCtxPopCurrent cuCtxPopCurrent;
 	PFN_cuGetErrorString cuGetErrorString;
+	/** diagnostics only, optional */
+	PFN_cuDriverGetVersion cuDriverGetVersion;
+	PFN_cuDeviceGetAttribute cuDeviceGetAttribute;
 
 	CudaApi() :
 			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
@@ -101,7 +106,8 @@ struct CudaApi {
 			cuEventSynchronize(NULL), cuEventElapsedTime(NULL),
 			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL),
 		cuCtxPushCurrent(NULL), cuCtxPopCurrent(NULL),
-		cuGetErrorString(NULL) {
+		cuGetErrorString(NULL), cuDriverGetVersion(NULL),
+		cuDeviceGetAttribute(NULL) {
 	}
 
 	bool load() {
@@ -164,6 +170,11 @@ struct CudaApi {
 		if (!cuGetErrorString)
 			cuGetErrorString = (PFN_cuGetErrorString) GetProcAddress(dll,
 					"cuGetErrorString");
+		// diagnostics only, optional: device identity for the log
+		cuDriverGetVersion = (PFN_cuDriverGetVersion) GetProcAddress(dll,
+				"cuDriverGetVersion");
+		cuDeviceGetAttribute = (PFN_cuDeviceGetAttribute) GetProcAddress(dll,
+				"cuDeviceGetAttribute");
 		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
 				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
 				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
@@ -245,6 +256,19 @@ std::vector<BackendDeviceInfo> enumerate() {
 	return list;
 }
 
+std::string unavailableReason() {
+	if (!g_cuda.load())
+		return "nvcuda.dll could not be loaded (no NVIDIA driver?)";
+	if (g_cuda.cuInit(0) != 0)
+		return "cuInit failed (driver not usable)";
+	int count = 0;
+	if (g_cuda.cuDeviceGetCount(&count) != 0)
+		return "cuDeviceGetCount failed";
+	if (count == 0)
+		return "the driver reports no CUDA devices";
+	return std::string();
+}
+
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int parallel) {
 	if (chunkMB <= 0 || repeats <= 0) {
@@ -273,6 +297,25 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	g_cuda.cuDeviceGetName(deviceName, sizeof(deviceName), dev);
 	size_t totalMem = 0;
 	g_cuda.cuDeviceTotalMem(&totalMem, dev);
+
+	// device identity for the log (name, compute capability, memory,
+	// driver version) - the driver API counterpart of memtestG80's
+	// cudaGetDeviceProperties report; it identifies unusual cards such
+	// as the CMP 170HX (GA100, compute capability 8.0, on patched data
+	// center drivers) from the log alone
+	int ccMajor = 0, ccMinor = 0;
+	if (g_cuda.cuDeviceGetAttribute) {
+		// CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR
+		g_cuda.cuDeviceGetAttribute(&ccMajor, 75, dev);
+		g_cuda.cuDeviceGetAttribute(&ccMinor, 76, dev);
+	}
+	int driverVersion = 0;
+	if (g_cuda.cuDriverGetVersion)
+		g_cuda.cuDriverGetVersion(&driverVersion);
+	out << "CUDA device " << deviceIdx << ": " << deviceName
+			<< ", compute capability " << ccMajor << "." << ccMinor << ", "
+			<< (totalMem / (1024ull * 1024ull)) << " MB, driver API "
+			<< driverVersion << std::endl;
 
 	CUcontext ctx = NULL;
 	if (g_cuda.cuCtxCreate(&ctx, 0, dev) != 0) {
