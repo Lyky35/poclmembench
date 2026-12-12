@@ -200,3 +200,28 @@ Working list, top to bottom. Commit + push after each completed step.
 - [x] GUI chunk map plans over the free VRAM when the device reports it
       (ROCm), so the map shows what the run will actually allocate
       instead of the whole card.
+
+## Round 6 feedback: 3+ cores still crawl on the last chunks (8/9 GB/s)
+
+- [x] Per-chunk memory telemetry: every chunk line carries the free host
+      RAM (and the free VRAM on CUDA/ROCm); a SLOW CHUNK diagnostic line
+      (chunk speed below a quarter of the best so far, three per run)
+      adds the split between GPU fill time and the whole chunk window.
+      The next log from a slow run pins the tail as budget
+      over-allocation (free VRAM collapsing), paged-out buffers (free
+      RAM collapsing) or clock throttle (both figures fine, fill time
+      climbing) - remote diagnosis without it is guesswork.
+- [x] Vulkan slab overshoot: a new device-memory slab claimed a fixed
+      4x chunk even when the plan needed less - up to three chunks
+      over budget on large chunk sizes, which the headroom could not
+      cover and the driver evicted the chunks around. Slabs now size to
+      the chunks still needed.
+- [x] Host RAM guard: every worker holds one chunk-sized readback buffer
+      plus the run a chunk-sized reference; with huge chunks many
+      workers could commit more RAM than the machine has. The GUI caps
+      the worker count to what fits in physical memory, with a warning.
+- [~] Uneven chunks: user permitted uneven chunk sizes where needed
+      ("if they need to be uneven chunks let them be uneven"); whole-
+      chunk planning is correct on every chunk size already (the budget
+      remainder stays unused, at most chunkBytes-1). Intent clarified
+      with the user before building partial final chunks.
