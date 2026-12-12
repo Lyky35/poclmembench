@@ -32,7 +32,9 @@
 
 // ---------------------------------------------------------------- constants
 static const char *APP_TITLE = "poclmembench 2.9";
-static const int WINDOW_W = 780;
+/** thin window: the dropdowns carry short names and the platform entry
+ * only the running driver version, so nothing needs a wide client */
+static const int WINDOW_W = 560;
 static const int WINDOW_H = 620;
 
 // control ids
@@ -67,8 +69,10 @@ static const int WINDOW_H = 620;
 // the control rows to the log toggle button (above the log window when it
 // is visible, above the "log to file" row when it is hidden) and stretches
 // with the client width, so the block map scales with the window size.
+// Its top edge is dynamic (g_gridTop): right below the chunk row while the
+// red warning is hidden, a row lower while the warning is shown, so no
+// dead space is left between the controls and the segments.
 #define GRID_X    12
-#define GRID_TOP  168 /** below the warning row (y 146..162) */
 #define LEGEND_H  22
 #define GRID_MARGIN 6 /** gap between grid, log button and log window */
 /** log toggle button row between the grid and the log window */
@@ -78,7 +82,7 @@ static const int WINDOW_H = 620;
 // edge above the status bar so it stretches with the client area
 #define LOG_MIN_H   60
 /** smallest client area the layout supports (grid + log + status bar) */
-#define CLIENT_MIN_W 764
+#define CLIENT_MIN_W 544
 #define CLIENT_MIN_H 530
 
 // chunk block colors, defrag style
@@ -140,7 +144,11 @@ static bool g_running = false;
 /** set by the Stop button; the bench thread sees it through the chunk
  * observer, which then returns false to stop the backend */
 static std::atomic<bool> g_stopRequested(false);
-static bool g_logVisible = false;
+/** the log window starts visible and sticks to the bottom while it fills */
+static bool g_logVisible = true;
+/** dynamic top edge of the chunk grid: below the chunk row, or one row
+ * lower while the red warning is shown (set by layoutBottom) */
+static int g_gridTop = 146;
 
 /** display state of one VRAM chunk block */
 enum ChunkState { CS_IDLE = 0, CS_RUNNING = 1, CS_OK = 2, CS_FAILED = 3 };
@@ -204,6 +212,18 @@ static void logFileLine(const std::string &line) {
 		g_logFile << line << "\n";
 }
 
+/** park the caret on the end of the text and scroll it into view.
+ * EM_SCROLLCARET alone is a no-op on some RichEdit versions, so the
+ * vertical scroll bar is forced to the bottom as well: the two together
+ * stick the log to the latest line on every edit/richedit version */
+static void scrollLogToEnd() {
+	if (!g_logEdit)
+		return;
+	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) -1, (LPARAM) -1);
+	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+	SendMessageA(g_logEdit, WM_VSCROLL, SB_BOTTOM, 0);
+}
+
 /** puts one line into the log window only; the file mirror happens in
  * appendLog()/LogStreamBuf, never twice for the same line. The log window
  * is a RichEdit when available: the character format is reset to the
@@ -225,12 +245,8 @@ static void appendLogGui(const std::string &line) {
 	int len = GetWindowTextLengthA(g_logEdit);
 	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
-	/** always scroll down to the latest line: park the caret on the fresh
-	 * end of the text and scroll it into view, so the log sticks to the
-	 * bottom while the test streams into it */
-	len = GetWindowTextLengthA(g_logEdit);
-	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
-	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+	/** always scroll down to the latest line (see scrollLogToEnd) */
+	scrollLogToEnd();
 }
 
 /** appends one line styled bold + colored (RichEdit only; a plain EDIT
@@ -254,10 +270,8 @@ static void appendLogStyled(const std::string &line, bool bold,
 	std::string text = line;
 	text += "\r\n";
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
-	// always scroll down to the latest line (see appendLogGui)
-	len = GetWindowTextLengthA(g_logEdit);
-	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
-	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+	// always scroll down to the latest line (see scrollLogToEnd)
+	scrollLogToEnd();
 	// reset to the default format for the lines that follow
 	memset(&cf, 0, sizeof(cf));
 	cf.cbSize = sizeof(cf);
@@ -299,10 +313,13 @@ static void initRichEdit() {
 }
 
 /** reposition everything below the control rows: the chunk grid stretches
- * from GRID_TOP down, the log toggle button row sits between the grid and
+ * from g_gridTop down, the log toggle button row sits between the grid and
  * the log window (above the actual log console), the log window above the
- * "log to file" row, the file row above the status bar. Called on every
- * resize and on log show/hide, so the whole bottom scales with the window. */
+ * "log to file" row, the file row above the status bar. The grid top hugs
+ * the chunk row while the red warning is hidden and drops one row while
+ * the warning is shown, so no dead band is left between the controls and
+ * the segments. Called on every resize, on log show/hide and on warning
+ * show/hide, so the whole bottom scales with the window. */
 static void layoutBottom(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
@@ -312,7 +329,19 @@ static void layoutBottom(HWND hwnd) {
 	if (g_logFileCheck)
 		MoveWindow(g_logFileCheck, GRID_X, fileRowY + 3, 160, 20, TRUE);
 
-	int availH = fileRowY - GRID_MARGIN - GRID_TOP;
+	/** the warning row only exists while it is shown: the grid starts
+	 * right below the chunk row (y 146) otherwise, one row lower with it */
+	bool warnShown = g_simulWarning != NULL
+			&& IsWindowVisible(g_simulWarning);
+	g_gridTop = warnShown ? 166 : 146;
+	if (warnShown) {
+		int warnW = rc.right - 24;
+		if (warnW < 100)
+			warnW = 100;
+		MoveWindow(g_simulWarning, GRID_X, g_gridTop - 24, warnW, 16, TRUE);
+	}
+
+	int availH = fileRowY - GRID_MARGIN - g_gridTop;
 	if (availH < 40)
 		availH = 40;
 	int gridH = availH;
@@ -333,7 +362,7 @@ static void layoutBottom(HWND hwnd) {
 			if (logH < LOG_MIN_H)
 				logH = LOG_MIN_H;
 		}
-		int btnY = GRID_TOP + gridH + GRID_MARGIN;
+		int btnY = g_gridTop + gridH + GRID_MARGIN;
 		int logTop = btnY + LOG_BTN_H + GRID_MARGIN;
 		int w = rc.right - 24;
 		if (w < 100)
@@ -345,7 +374,7 @@ static void layoutBottom(HWND hwnd) {
 		// log hidden: the toggle row sits right above the file row, the
 		// grid takes everything between the controls and the button
 		int btnY = fileRowY - GRID_MARGIN - LOG_BTN_H;
-		gridH = btnY - GRID_MARGIN - GRID_TOP;
+		gridH = btnY - GRID_MARGIN - g_gridTop;
 		if (gridH < 40)
 			gridH = 40;
 		MoveWindow(g_logButton, GRID_X, btnY, 110, LOG_BTN_H, TRUE);
@@ -354,9 +383,9 @@ static void layoutBottom(HWND hwnd) {
 	if (gridW < 100)
 		gridW = 100;
 	g_gridRect.left = GRID_X;
-	g_gridRect.top = GRID_TOP;
+	g_gridRect.top = g_gridTop;
 	g_gridRect.right = GRID_X + gridW;
-	g_gridRect.bottom = GRID_TOP + gridH;
+	g_gridRect.bottom = g_gridTop + gridH;
 	computeLayout(g_chunkStates.size());
 	/** repaint the whole client area, not just the new grid rect: when the
 	 * grid shrinks or moves, stale block pixels would otherwise stay where
@@ -369,47 +398,43 @@ static void setLogVisible(bool visible) {
 	ShowWindow(g_logEdit, visible ? SW_SHOWNORMAL : SW_HIDE);
 	SetWindowTextA(g_logButton, visible ? "Log  \x96  hide" : "Log  \x96  show");
 	layoutBottom(g_main);
-	if (visible && g_logEdit) {
+	if (visible) {
 		/** show the latest line right away: the log may have filled up
 		 * while it was hidden, so jump to the bottom when it appears */
-		int len = GetWindowTextLengthA(g_logEdit);
-		SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
-		SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+		scrollLogToEnd();
 	}
 }
 
 /** reflow the top control rows with the client width: the device and the
- * platform dropdowns stretch across the whole row and the run/stress
- * buttons stay glued to the right edge, so resizing the window moves the
- * elements into the extra space instead of leaving it empty. Called on
- * every resize and once at startup. */
+ * platform dropdowns stretch up to the button column on the right edge
+ * (run on row 1, stress on row 2), the PTX selector fills the backend row,
+ * so resizing the window moves the elements into the extra space instead
+ * of leaving it empty. Called on every resize and once at startup. */
 static void layoutTop(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
 	int w = rc.right;
-	int comboW = w - 72 - 12; /** from x 72 to the right margin */
+	// the button column hugs the right edge; the dropdowns stretch up to
+	// it with an 8 px gap
+	int btnX = w - 12 - 100;
+	int comboW = btnX - 8 - 72; /** from x 72 to the button column */
 	if (comboW < 100)
 		comboW = 100;
 	if (g_deviceCombo)
 		MoveWindow(g_deviceCombo, 72, 10, comboW, 300, TRUE);
 	if (g_platformCombo)
 		MoveWindow(g_platformCombo, 72, 38, comboW, 300, TRUE);
-	// the run/stress buttons keep their size and hug the right edge
-	if (g_stressButton) {
-		int stressX = w - 12 - 116;
-		MoveWindow(g_stressButton, stressX, 66, 116, 28, TRUE);
-		int runX = stressX - 6 - 100;
-		if (g_runButton)
-			MoveWindow(g_runButton, runX, 66, 100, 28, TRUE);
-		// the PTX selector fills the gap between the backend group and
-		// the run button (hidden for the other backends, so stretching
-		// it unconditionally is harmless)
-		if (g_cudaCombo) {
-			int ptxW = runX - 12 - 308;
-			if (ptxW < 120)
-				ptxW = 120;
-			MoveWindow(g_cudaCombo, 308, 70, ptxW, 300, TRUE);
-		}
+	if (g_runButton)
+		MoveWindow(g_runButton, btnX, 9, 100, 24, TRUE);
+	if (g_stressButton)
+		MoveWindow(g_stressButton, btnX, 37, 100, 24, TRUE);
+	// the PTX selector fills the backend row right of the "PTX:" label
+	// (hidden for the other backends, so stretching it is harmless)
+	if (g_cudaCombo) {
+		int ptxW = w - 12 - 308;
+		if (ptxW < 120)
+			ptxW = 120;
+		MoveWindow(g_cudaCombo, 308, 70, ptxW, 300, TRUE);
 	}
 }
 
@@ -455,6 +480,10 @@ static void updateSimulWarning() {
 		show = cores > 4;
 	}
 	ShowWindow(g_simulWarning, show ? SW_SHOWNORMAL : SW_HIDE);
+	/** the warning row appears and disappears above the grid, so the grid
+	 * top (and everything below it) shifts with it */
+	if (g_main)
+		layoutBottom(g_main);
 }
 
 /** number of simultaneous chunk workers: 1 when the checkbox is off,
@@ -558,10 +587,28 @@ static unsigned long long selectedDeviceMem() {
 	return deviceMem;
 }
 
+/** CL_DEVICE_MAX_MEM_ALLOC_SIZE of the selected OpenCL device in MB, 0
+ * when unknown (nothing selected, or a non-OpenCL backend where the
+ * per-buffer cap does not apply). The chunk dropdown stays below this so
+ * the engine never has to clamp a size the user picked. */
+static unsigned long long selectedDeviceMaxAllocMB() {
+	if (selectedBackend() != BACKEND_OPENCL)
+		return 0;
+	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
+	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
+	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
+		const PlatformEntry &pe = g_platforms[p];
+		if (d < (int) pe.devices.size())
+			return pe.devices[d].maxAllocMem >> 20;
+	}
+	return 0;
+}
+
 /** rebuild the chunk size dropdown: 16 MB upwards in *2 steps, the largest
- * entry reaching half of the selected device's VRAM; unknown device memory
- * falls back to a fixed list. The previous selection is kept when its size
- * is still offered, otherwise the entry closest to the default is picked. */
+ * entry reaching half of the selected device's VRAM (and no OpenCL device's
+ * maximum buffer size); unknown device memory falls back to a fixed list.
+ * The previous selection is kept when its size is still offered, otherwise
+ * the entry closest to the default is picked. */
 static void rebuildChunkCombo() {
 	int keepMB = currentChunkMB();
 	SendMessageA(g_chunkCombo, CB_RESETCONTENT, 0, 0);
@@ -569,6 +616,12 @@ static void rebuildChunkCombo() {
 	std::vector<int> sizes;
 	if (mem > 0) {
 		unsigned long long maxMB = mem / 2 / (1024ull * 1024ull);
+		/** OpenCL devices cap a single buffer at CL_DEVICE_MAX_MEM_ALLOC_SIZE;
+		 * chunks beyond that would be clamped by the engine, so the
+		 * dropdown simply does not offer them */
+		unsigned long long maxAllocMB = selectedDeviceMaxAllocMB();
+		if (maxAllocMB > 0 && maxAllocMB < maxMB)
+			maxMB = maxAllocMB;
 		for (int mb = 16; mb <= 65536 && (unsigned long long) mb <= maxMB;
 				mb *= 2)
 			sizes.push_back(mb);
@@ -613,8 +666,12 @@ static void rebuildGrid() {
 		unsigned long mSIZE =
 				(unsigned long) currentChunkMB() * (1024ul * 1024ul);
 		if (mSIZE > 1) {
-			// same formula as OclEngine::AllocBuffers()
-			n = (size_t) (deviceMem / (mSIZE - 1));
+			// same fill model as OclEngine::AllocBuffers(): everything
+			// but the reserved headroom (total/16, minimum 128 MB)
+			unsigned long long headroom = deviceMem / 16;
+			if (headroom < (128ULL << 20))
+				headroom = 128ULL << 20;
+			n = (size_t) ((deviceMem - headroom) / mSIZE);
 			if (n > 100000)
 				n = 100000; // sanity cap
 		}
@@ -1070,11 +1127,16 @@ static void rebuildPlatformCombo() {
 	if (backend == BACKEND_OPENCL) {
 		for (size_t i = 0; i < g_platforms.size(); i++) {
 			const PlatformEntry &pe = g_platforms[i];
-			std::string label = "[" + std::to_string(i) + "] " + pe.name
-					+ " (" + pe.vendor;
-			if (!pe.version.empty())
-				label += ", " + pe.version;
-			label += ")";
+			/** the platform entry shows just the driver the platform
+			 * runs ("OpenCL 2.1 AMD-APP 3679", i.e. the platform version
+			 * with the build parentheses stripped), so the window can
+			 * stay thin; the device dropdown picks the GPU */
+			std::string label;
+			for (size_t c = 0; c < pe.version.size(); c++)
+				if (pe.version[c] != '(' && pe.version[c] != ')')
+					label += pe.version[c];
+			if (label.empty())
+				label = pe.name + " (" + pe.vendor + ")";
 			SendMessageA(g_platformCombo, CB_ADDSTRING, 0,
 					(LPARAM) label.c_str());
 		}
@@ -1360,8 +1422,10 @@ static void createControls(HWND hwnd) {
 	g_simulCheck = makeControl("BUTTON", "Simultaneous chunks",
 			BS_AUTOCHECKBOX, 188, 116, 148, 20, hwnd, ID_SIMUL_CHECK, uiFont);
 	SendMessageA(g_simulCheck, BM_SETCHECK, BST_UNCHECKED, 0);
-	g_simulCores = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 338, 114, 50,
-			300, hwnd, ID_SIMUL_CORES, uiFont);
+	/** WS_VSCROLL: the list reaches all system cores and can outgrow the
+	 * dropdown's visible rows, so it has to scroll */
+	g_simulCores = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL,
+			338, 114, 50, 300, hwnd, ID_SIMUL_CORES, uiFont);
 	{
 		/** the dropdown starts at 2 chunks (simultaneous needs more than
 		 * one to do anything) and reaches all system cores; single core
@@ -1384,7 +1448,7 @@ static void createControls(HWND hwnd) {
 	makeControl("STATIC", "cores", SS_LEFT, 392, 118, 34, 16, hwnd, 0, uiFont);
 	/** the log toggle button is positioned by layoutBottom() between the
 	 * chunk grid and the log window (over the log console) */
-	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON,
+	g_logButton = makeControl("BUTTON", "Log  \x96  hide", BS_PUSHBUTTON,
 			664, 80, 92, 26, hwnd, ID_LOG_BUTTON, uiFont);
 
 	// --- warning row between the controls and the grid, only shown while
@@ -1398,12 +1462,12 @@ static void createControls(HWND hwnd) {
 			ID_SIMUL_WARN, g_warnFont);
 	ShowWindow(g_simulWarning, SW_HIDE);
 
-	// --- log window (hidden until toggled); a RichEdit when one loaded,
-	// so the completion lines can be bold and green/red
+	/** the log window starts visible: the user watches the run stream
+	 * into it from the first line on */
 	g_logEdit = makeControl(g_richClass ? g_richClass : "EDIT", "",
 			ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
-			12, 366, 740, 160, hwnd, ID_LOG_EDIT, g_logFont);
-	ShowWindow(g_logEdit, SW_HIDE); /** g_logVisible starts as false */
+			12, 366, 520, 160, hwnd, ID_LOG_EDIT, g_logFont);
+	ShowWindow(g_logEdit, SW_SHOWNORMAL);
 
 	// --- "log to file" checkbox, bottom row above the status bar,
 	// positioned by layoutBottom(); unchecked = no log files at all

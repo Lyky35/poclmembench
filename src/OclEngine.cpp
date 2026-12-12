@@ -173,7 +173,7 @@ void OclEngine::clinfo(std::ostream &info) {
 
 }
 // -------------------------------------------------------------------------------
-int OclEngine::RunBench1(const std::string& function, const int size,
+int OclEngine::RunBench1(const std::string& function, int size,
 		const int repeats, const int parallel, const int stress) {
 	checksFailed = false;
 	allocErrors = 0;
@@ -182,6 +182,19 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 		out << "FAILED (invalid size or repeats)" << std::endl;
 		checksFailed = true;
 		return 1;
+	}
+
+	/** the device caps the size of a single buffer through
+	 * CL_DEVICE_MAX_MEM_ALLOC_SIZE; a chunk beyond that fails with
+	 * CL_INVALID_BUFFER_SIZE, so clamp to the largest size the device
+	 * accepts and say so instead of failing the whole run */
+	cl_ulong maxAlloc = device.getInfo<CL_DEVICE_MAX_MEM_ALLOC_SIZE>();
+	if (maxAlloc > 0 && (cl_ulong) size * (1UL << 20) > maxAlloc) {
+		int maxMB = (int) (maxAlloc >> 20);
+		out << "Chunk size " << size << " MB exceeds the device maximum "
+				<< "buffer size (" << maxMB << " MB), clamping to "
+				<< maxMB << " MB" << std::endl;
+		size = maxMB;
 	}
 
 	cl::Program prg = CreateProgram(); //throws when the kernel source fails to build
@@ -510,7 +523,25 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 size_t OclEngine::AllocBuffers(int chunkSize) {
 	unsigned long mSIZE = chunkSize * (int)pow(2,20);
 	cl_ulong mGlobalMemSize = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
-	for (unsigned int i = 0; i < mGlobalMemSize / (mSIZE - 1); i++) {
+	/** OpenCL reports no free memory, so the run fills everything but a
+	 * headroom the same rule as the CUDA/ROCm backends reserve (total/16,
+	 * minimum 128 MB): desktop, driver and other processes keep their VRAM
+	 * and the benchmark never tries to claim it */
+	cl_ulong headroom = mGlobalMemSize / 16;
+	if (headroom < (128UL << 20))
+		headroom = 128UL << 20;
+	cl_ulong fillMem = mGlobalMemSize > headroom ? mGlobalMemSize - headroom : 0;
+	out << "VRAM: " << mGlobalMemSize / (1UL << 20) << " MB total, "
+			<< headroom / (1UL << 20) << " MB headroom reserved "
+			<< "(OpenCL reports no free memory), filling "
+			<< fillMem / (1UL << 20) << " MB" << std::endl;
+	if (fillMem == 0 || (cl_ulong) mSIZE > fillMem) {
+		out << "Problem !!! chunk " << chunkSize << " MB does not fit into "
+				<< "the fillable VRAM" << std::endl;
+		return 0;
+	}
+	size_t chunkCount = (size_t) (fillMem / mSIZE);
+	for (size_t i = 0; i < chunkCount; i++) {
 //		out << "Allocating chunk: " << std::setw(3) << i;
 		cl_int err = CL_SUCCESS;
 		cl::Buffer memBuf(context, 0, mSIZE, NULL, &err);

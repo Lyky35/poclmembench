@@ -95,3 +95,33 @@ Working list, top to bottom. Commit + push after each completed step.
   info without module granularity; Vulkan has no memory sensors at all), so
   that part stays a driver-internal/firmware question - noted, nothing to
   implement.
+## Round 2 feedback on the 2.9 pre-release
+
+- [x] Dead space under the chunk size row: the grid top was a fixed
+      GRID_TOP 168 that assumed the red warning row was always there.
+      New dynamic g_gridTop (146 without the warning, 166 with), set by
+      layoutBottom() and re-run from updateSimulWarning(), so the grid
+      hugs the chunk row and shifts with the warning.
+- [x] Thin window: WINDOW_W 780 -> 560, CLIENT_MIN_W 764 -> 544; run and
+      stress buttons moved into the device/platform rows as a right-edge
+      column (layoutTop), PTX selector fills the backend row.
+- [x] Platform dropdown shows only the driver: the OpenCL entries are the
+      CL_PLATFORM_VERSION string with the build parentheses stripped
+      ("OpenCL 2.1 AMD-APP 3679"), device names stay in the device dropdown.
+- [x] Log starts visible: g_logVisible true from startup, button reads
+      "Log - hide"; WM_APP_DONE still pops it up if it was hidden.
+- [x] Log autoscroll really sticks: EM_SCROLLCARET alone is a no-op on
+      some RichEdit versions, so scrollLogToEnd() parks the caret with
+      EM_SETSEL(-1, -1) and forces WM_VSCROLL SB_BOTTOM as well; used by
+      appendLogGui, appendLogStyled and setLogVisible.
+- [x] Cores dropdown scrolls: WS_VSCROLL added to the simultaneous-chunks
+      combo, so all-core machines reach every entry.
+- [x] OpenCL pre-allocation headroom: AllocBuffers() no longer claims the
+      whole VRAM (old loop filled globalMem/(chunk-1) buffers); it reserves
+      total/16 (min 128 MB) like the CUDA/ROCm backends, logs the
+      total/headroom/fill figures, and the GUI grid uses the same fill
+      model. 512 MB chunks on a 24 GB card now fill 23040 MB, not 24576.
+- [x] Chunk sizes above CL_DEVICE_MAX_MEM_ALLOC_SIZE: RunBench1() clamps
+      the chunk to the device maximum and logs it instead of failing with
+      CL_INVALID_BUFFER_SIZE; the GUI chunk dropdown no longer offers
+      sizes above the selected OpenCL device's max buffer size.

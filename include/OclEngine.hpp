@@ -141,7 +141,7 @@ public:
 	 * @return 0 when all chunks passed, 1 when FAILED was reported,
 	 *         2 when the chunk observer requested a stop
 	 */
-	int RunBench1(const std::string &function, const int size, const int repeats,
+	int RunBench1(const std::string &function, int size, const int repeats,
 		const int parallel = 1, const int stress = 0);
 
 	/**
