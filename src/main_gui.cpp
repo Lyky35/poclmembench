@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// poclmembench 2.0 WinGUI - native Windows GUI frontend (proof of concept)
+// poclmembench 2.9 - native Windows GUI frontend
 //
 // Win32 application without external UI dependencies. It reuses the OclEngine
 // benchmark core: the engine output is captured through a std::streambuf and
@@ -31,7 +31,7 @@
 #include "VulkanBackend.hpp"
 
 // ---------------------------------------------------------------- constants
-static const char *APP_TITLE = "poclmembench 2.0 - WinGUI";
+static const char *APP_TITLE = "poclmembench 2.9";
 static const int WINDOW_W = 780;
 static const int WINDOW_H = 580;
 
