@@ -80,6 +80,11 @@ const int HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR = 11;
 const int HIP_POINTER_ATTRIBUTE_RANGE_SIZE = 12;
 typedef hipError_t (*PFN_hipPointerGetAttribute)(void *, int, void *);
 
+/** hipRuntimeGetVersion reports the HIP runtime version as
+ * MAJOR*10000000 + MINOR*100000 + PATCH (hip_runtime_api.h); optional,
+ * old runtimes without the export simply show no version */
+typedef hipError_t (*PFN_hipRuntimeGetVersion)(int *);
+
 /** hipMemcpyKind values for the host/device copies */
 const int HIP_MEMCPY_HTOH = 1;
 const int HIP_MEMCPY_DTOH = 2;
@@ -110,6 +115,8 @@ struct HipApi {
 	PFN_hipGetErrorString hipGetErrorString;
 	/** optional: allocation address ranges for the VRAM diagnostics */
 	PFN_hipPointerGetAttribute hipPointerGetAttribute;
+	/** optional: runtime version for the platform selector */
+	PFN_hipRuntimeGetVersion hipRuntimeGetVersion;
 
 	HipApi() :
 #ifdef _WIN32
@@ -124,7 +131,8 @@ struct HipApi {
 			hipStreamDestroy(NULL),
 			hipEventCreate(NULL), hipEventRecord(NULL), hipEventSynchronize(NULL),
 			hipEventElapsedTime(NULL), hipEventDestroy(NULL),
-			hipGetErrorString(NULL), hipPointerGetAttribute(NULL) {
+			hipGetErrorString(NULL), hipPointerGetAttribute(NULL),
+			hipRuntimeGetVersion(NULL) {
 	}
 
 	void *symbol(const char *name) const {
@@ -176,6 +184,9 @@ hipInit = (PFN_hipInit) symbol("hipInit");
 		// optional: VRAM diagnostics - allocation address ranges
 		hipPointerGetAttribute = (PFN_hipPointerGetAttribute) symbol(
 				"hipPointerGetAttribute");
+		// optional: runtime version for the platform selector
+		hipRuntimeGetVersion = (PFN_hipRuntimeGetVersion) symbol(
+				"hipRuntimeGetVersion");
 #undef HIP_GET
 		if (!hipGetDeviceCount || !hipDeviceGetName || !hipMemGetInfo
 				|| !hipMalloc
@@ -249,6 +260,20 @@ std::vector<BackendDeviceInfo> enumerate() {
 	return list;
 }
 
+std::string versionString() {
+	if (!g_hip.load())
+		return std::string();
+	int version = 0;
+	if (!g_hip.hipRuntimeGetVersion || g_hip.hipRuntimeGetVersion(&version)
+			!= 0 || version <= 0)
+		return std::string();
+	/** MAJOR*10000000 + MINOR*100000 + PATCH (hip_runtime_api.h) */
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%d.%d.%d", version / 10000000,
+			(version / 100000) % 100, version % 100000);
+	return std::string(buf);
+}
+
 int run(int device, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int maxChunks, int parallel,
 		int stress) {
@@ -290,13 +315,19 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 
+	/**
+	 * Report how much VRAM the desktop, the driver and other processes
+	 * already hold, so the run only fills the free part - populating VRAM
+	 * that is in use makes the driver evict and page the buffers around
+	 * and collapses the fill speed.
+	 */
+	out << "VRAM: " << (totalBytes / (1024ull * 1024ull)) << " MB total, "
+			<< (freeBytes / (1024ull * 1024ull)) << " MB free, "
+			<< ((totalBytes - freeBytes) / (1024ull * 1024ull))
+			<< " MB in use (desktop/driver)" << std::endl;
+
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
-	unsigned long long capacity = (unsigned long long) totalBytes
-			/ (chunkBytes - 1);
-	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
-		capacity = (unsigned long long) maxChunks;
-
 	/**
 	 * Lazy chunk allocation: the buffers are allocated chunk by chunk
 	 * while the run progresses (one slot per possible chunk, filled on
@@ -308,6 +339,13 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	unsigned long long headroom = totalBytes / 16;
 	if (headroom < 128ull * 1024 * 1024)
 		headroom = 128ull * 1024 * 1024;
+	/** one slot per chunk the free memory (minus the headroom) holds */
+	unsigned long long allocMem = freeBytes > headroom
+			? freeBytes - headroom
+			: freeBytes;
+	unsigned long long capacity = allocMem / (chunkBytes - 1);
+	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
+		capacity = (unsigned long long) maxChunks;
 	std::vector<void *> buffers((size_t) capacity, NULL);
 	/** address range of every chunk allocation (0,0 = unknown), for the
 	 * VRAM diagnostics: chunk lines carry it, failing chunks get

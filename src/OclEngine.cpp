@@ -197,6 +197,16 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 	size_t wordCount = mSIZE / sizeof(cl_int);
 
 	out << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
+	/**
+	 * OpenCL exposes neither device addresses nor free VRAM through its
+	 * API, so unlike CUDA/ROCm/Vulkan there is no per-chunk address range
+	 * to log and no "VRAM in use" figure to report. Say so, so the missing
+	 * addresses read as a platform limit and not as a bug: failing chunks
+	 * are still clustered by their MB offsets.
+	 */
+	out << "VRAM: OpenCL reports no free-memory or device-address API; the"
+			" VRAM diagnostics cluster failing chunks by MB offsets"
+			<< std::endl;
 	if (stress)
 		out << "stress test: continuous fill+verify passes until stopped"
 				<< std::endl;

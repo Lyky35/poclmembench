@@ -68,6 +68,9 @@ typedef CUresult (*PFN_cuCtxSynchronize)(void);
 /** allocation address ranges for the VRAM diagnostics (optional) */
 typedef CUresult (*PFN_cuMemGetAddressRange)(CUdeviceptr *, size_t *,
 		CUdeviceptr);
+/** free/total device memory: tells how much VRAM the desktop and the
+ * driver already use, so the benchmark only fills the free part */
+typedef CUresult (*PFN_cuMemGetInfo)(size_t *, size_t *);
 
 /** the first export that exists. Functions whose signature changed for
  * 64 bit Windows got a _v2 suffix in CUDA 4.0; the plain names are the
@@ -120,6 +123,8 @@ struct CudaApi {
 	PFN_cuCtxSynchronize cuCtxSynchronize;
 	/** optional: allocation address ranges for the VRAM diagnostics */
 	PFN_cuMemGetAddressRange cuMemGetAddressRange;
+	/** free/total device memory for the "VRAM in use" report (optional) */
+	PFN_cuMemGetInfo cuMemGetInfo;
 
 	CudaApi() :
 			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
@@ -133,7 +138,7 @@ struct CudaApi {
 		cuCtxPushCurrent(NULL), cuCtxPopCurrent(NULL),
 		cuGetErrorString(NULL), cuDriverGetVersion(NULL),
 		cuDeviceGetAttribute(NULL), cuCtxSynchronize(NULL),
-		cuMemGetAddressRange(NULL) {
+		cuMemGetAddressRange(NULL), cuMemGetInfo(NULL) {
 	}
 
 	bool load() {
@@ -197,6 +202,9 @@ struct CudaApi {
 		// optional: VRAM diagnostics - allocation address ranges
 		cuMemGetAddressRange = (PFN_cuMemGetAddressRange) loadSym(dll,
 				"cuMemGetAddressRange_v2", "cuMemGetAddressRange");
+		// optional: free/total memory for the "VRAM in use" report
+		cuMemGetInfo = (PFN_cuMemGetInfo) loadSym(dll, "cuMemGetInfo_v2",
+				"cuMemGetInfo");
 		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
 				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
 				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
@@ -432,6 +440,15 @@ std::string unavailableReason() {
 	return std::string();
 }
 
+int driverVersion() {
+	if (!g_cuda.load())
+		return 0;
+	int version = 0;
+	if (g_cuda.cuDriverGetVersion)
+		g_cuda.cuDriverGetVersion(&version);
+	return version;
+}
+
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int parallel, int ptxRung,
 		int stress) {
@@ -498,6 +515,27 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	if (g_cuda.cuCtxCreate(&ctx, 0, dev) != 0) {
 		out << "FAILED (cuCtxCreate)" << std::endl;
 		return 1;
+	}
+
+	/**
+	 * Free vs. total VRAM: the desktop, the driver and any other process
+	 * already hold part of the memory, and cuMemGetInfo (needs a current
+	 * context, hence here) reports what is actually left. The benchmark
+	 * fills only the free part - populating VRAM that is already in use
+	 * makes the driver evict and page the buffers around and collapses
+	 * the fill speed. Without the query the run falls back to the total.
+	 */
+	size_t freeMem = 0;
+	bool haveFree = false;
+	if (g_cuda.cuMemGetInfo) {
+		size_t tot = 0;
+		if (g_cuda.cuMemGetInfo(&freeMem, &tot) == 0 && tot > 0) {
+			haveFree = true;
+			out << "VRAM: " << (tot / (1024ull * 1024ull)) << " MB total, "
+					<< (freeMem / (1024ull * 1024ull)) << " MB free, "
+					<< ((tot - freeMem) / (1024ull * 1024ull))
+					<< " MB in use (desktop/driver)" << std::endl;
+		}
 	}
 
 	// JIT compile the embedded PTX and resolve the fill kernel. The
@@ -598,15 +636,25 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		out << "stress test: continuous fill+verify passes until stopped"
 				<< std::endl;
 
-	// allocate chunks until the device memory is used up, same formula as
-	// OclEngine::AllocBuffers()
+	// allocate chunks until the free device memory is used up, same
+	// formula as OclEngine::AllocBuffers() but over the free part only:
+	// VRAM that is already in use stays untouched. A headroom of total/16
+	// (minimum 128 MB) is left for the driver so the last chunks cannot
+	// starve the desktop; without the free query the total is used.
 	const unsigned long long chunkBytes =
 			(unsigned long long) chunkMB * 1024ull * 1024ull;
+	unsigned long long allocMem = totalMem;
+	if (haveFree) {
+		unsigned long long headroom = totalMem / 16;
+		if (headroom < 128ull * 1024 * 1024)
+			headroom = 128ull * 1024 * 1024;
+		allocMem = freeMem > headroom ? freeMem - headroom : freeMem;
+	}
 	std::vector<CUdeviceptr> buffers;
 	/** address range of every chunk allocation, for the VRAM diagnostics
 	 * (chunk lines carry it, failing chunks get clustered by it) */
 	std::vector<failcluster::Range> addrRanges;
-	for (unsigned long long i = 0; i < totalMem / (chunkBytes - 1); i++) {
+	for (unsigned long long i = 0; i < allocMem / (chunkBytes - 1); i++) {
 		CUdeviceptr p = 0;
 		if (g_cuda.cuMemAlloc(&p, (size_t) chunkBytes) == 0) {
 			buffers.push_back(p);

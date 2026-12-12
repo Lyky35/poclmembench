@@ -31,6 +31,11 @@ std::string unavailableReason();
 /** all CUDA devices, empty when unavailable */
 std::vector<BackendDeviceInfo> enumerate();
 
+/** CUDA driver version as the driver API reports it (e.g. 12060 for
+ * CUDA 12.6), 0 when the driver is not usable. The GUI shows it next to
+ * the platform selector. */
+int driverVersion();
+
 /**
  * Run the fill benchmark on one CUDA device, mirroring OclEngine::RunBench1:
  * chunks are allocated until the device memory is used up, every chunk is

@@ -33,7 +33,7 @@
 // ---------------------------------------------------------------- constants
 static const char *APP_TITLE = "poclmembench 2.9";
 static const int WINDOW_W = 780;
-static const int WINDOW_H = 580;
+static const int WINDOW_H = 620;
 
 // control ids
 #define ID_PLATFORM_COMBO 101
@@ -50,7 +50,6 @@ static const int WINDOW_H = 580;
 #define ID_SIMUL_CHECK    112 /** "Simultaneous chunks" checkbox */
 #define ID_SIMUL_WARN     113 /** red warning, shown when X > 4 cores */
 #define ID_CUDA_COMBO     114 /** PTX era selector, shown for CUDA */
-#define ID_ROCM_COMBO     115 /** ROCm agent selector, shown for ROCm */
 #define ID_STRESS_BUTTON  116
 #define ID_LOGFILE_CHECK  117 /** "Log to file", unchecked by default */
 #define ID_SIMUL_CORES    118 /** core count dropdown, enabled by the checkbox */
@@ -65,20 +64,22 @@ static const int WINDOW_H = 580;
 #define WM_APP_BACKENDNOTE (WM_APP + 7) /** backend probe note, LPARAM = new std::string* */
 
 // VRAM chunk grid geometry (client coordinates). The grid spans from below
-// the control rows to the top of the log window (or the "log to file" row
-// when the log is hidden) and stretches with the client width, so the block
-// map scales with the window size.
+// the control rows to the log toggle button (above the log window when it
+// is visible, above the "log to file" row when it is hidden) and stretches
+// with the client width, so the block map scales with the window size.
 #define GRID_X    12
-#define GRID_TOP  122 /** below the warning row (y 102..118) */
+#define GRID_TOP  168 /** below the warning row (y 146..162) */
 #define LEGEND_H  22
-#define GRID_MARGIN 6 /** gap between grid and log / file checkbox row */
+#define GRID_MARGIN 6 /** gap between grid, log button and log window */
+/** log toggle button row between the grid and the log window */
+#define LOG_BTN_H 22
 
 // console log window: top edge fixed below the grid, anchored to the bottom
 // edge above the status bar so it stretches with the client area
 #define LOG_MIN_H   60
 /** smallest client area the layout supports (grid + log + status bar) */
 #define CLIENT_MIN_W 764
-#define CLIENT_MIN_H 484
+#define CLIENT_MIN_H 530
 
 // chunk block colors, defrag style
 #define COLOR_CHUNK_IDLE    RGB(130, 130, 130) /** disabled gray before the test */
@@ -116,8 +117,6 @@ static HWND g_simulCores = NULL;
 static HWND g_simulWarning = NULL;
 static HWND g_cudaCombo = NULL;
 static HWND g_cudaLabel = NULL;
-static HWND g_rocmCombo = NULL;
-static HWND g_rocmLabel = NULL;
 static HWND g_logFileCheck = NULL;
 static HFONT g_warnFont = NULL;
 static HWND g_logEdit = NULL;
@@ -130,7 +129,13 @@ static bool g_richEdit = false;
 static const char *g_richClass = NULL;
 
 static std::vector<PlatformEntry> g_platforms; /** cached enumeration result */
-static std::vector<BackendDeviceInfo> g_rocmDevices; /** ROCm agents for the selector */
+/** device list of each non-OpenCL backend, filled by the probe; the
+ * platform dropdown shows the list of the selected backend */
+static std::vector<BackendDeviceInfo> g_backendDevs[4];
+/** backend versions for the platform dropdown: CUDA driver version
+ * (0 = unknown) and the ROCm runtime version string */
+static int g_cudaDriverVersion = 0;
+static std::string g_rocmVersion;
 static bool g_running = false;
 /** set by the Stop button; the bench thread sees it through the chunk
  * observer, which then returns false to stop the backend */
@@ -220,6 +225,11 @@ static void appendLogGui(const std::string &line) {
 	int len = GetWindowTextLengthA(g_logEdit);
 	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
+	/** always scroll down to the latest line: park the caret on the fresh
+	 * end of the text and scroll it into view, so the log sticks to the
+	 * bottom while the test streams into it */
+	len = GetWindowTextLengthA(g_logEdit);
+	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
 }
 
@@ -244,6 +254,9 @@ static void appendLogStyled(const std::string &line, bool bold,
 	std::string text = line;
 	text += "\r\n";
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
+	// always scroll down to the latest line (see appendLogGui)
+	len = GetWindowTextLengthA(g_logEdit);
+	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
 	// reset to the default format for the lines that follow
 	memset(&cf, 0, sizeof(cf));
@@ -264,6 +277,7 @@ static void setStatus(const char *text) {
 /** find a rich edit control class so the log can carry bold colored
  * completion lines: msftedit (RichEdit 4.1) first, then riched20, riched32 */
 static void computeLayout(size_t n); /** forward, defined in the chunk grid section */
+static void rebuildPlatformCombo(); /** forward, defined in the combo helpers */
 
 static void initRichEdit() {
 	static const char *dlls[] = { "msftedit.dll", "riched20.dll", "riched32.dll" };
@@ -285,10 +299,10 @@ static void initRichEdit() {
 }
 
 /** reposition everything below the control rows: the chunk grid stretches
- * from GRID_TOP down to the log window (or to the "log to file" row when the
- * log is hidden), the log itself sits between grid and the file row, the
- * file row above the status bar. Called on every resize and on log
- * show/hide, so the grid scales with the window. */
+ * from GRID_TOP down, the log toggle button row sits between the grid and
+ * the log window (above the actual log console), the log window above the
+ * "log to file" row, the file row above the status bar. Called on every
+ * resize and on log show/hide, so the whole bottom scales with the window. */
 static void layoutBottom(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
@@ -303,23 +317,38 @@ static void layoutBottom(HWND hwnd) {
 		availH = 40;
 	int gridH = availH;
 	if (g_logVisible && g_logEdit) {
-		// the log gets a bit under half of the space, never less than
-		// LOG_MIN_H; the grid keeps whatever is left (min 40 px)
-		int logH = availH * 2 / 5;
+		// the log toggle row and the log window share the space with the
+		// grid: the log gets a bit under half of the usable space, never
+		// less than LOG_MIN_H; the grid keeps whatever is left (min 40 px)
+		int usable = availH - LOG_BTN_H - GRID_MARGIN;
+		if (usable < 40)
+			usable = 40;
+		int logH = usable * 2 / 5;
 		if (logH < LOG_MIN_H)
 			logH = LOG_MIN_H;
-		gridH = availH - GRID_MARGIN - logH;
+		gridH = usable - logH;
 		if (gridH < 40) {
 			gridH = 40;
-			logH = availH - GRID_MARGIN - gridH;
+			logH = usable - gridH;
 			if (logH < LOG_MIN_H)
 				logH = LOG_MIN_H;
 		}
-		int logTop = GRID_TOP + gridH + GRID_MARGIN;
+		int btnY = GRID_TOP + gridH + GRID_MARGIN;
+		int logTop = btnY + LOG_BTN_H + GRID_MARGIN;
 		int w = rc.right - 24;
 		if (w < 100)
 			w = 100;
+		/** the toggle button sits under the sectors, over the log console */
+		MoveWindow(g_logButton, GRID_X, btnY, 110, LOG_BTN_H, TRUE);
 		MoveWindow(g_logEdit, GRID_X, logTop, w, logH, TRUE);
+	} else {
+		// log hidden: the toggle row sits right above the file row, the
+		// grid takes everything between the controls and the button
+		int btnY = fileRowY - GRID_MARGIN - LOG_BTN_H;
+		gridH = btnY - GRID_MARGIN - GRID_TOP;
+		if (gridH < 40)
+			gridH = 40;
+		MoveWindow(g_logButton, GRID_X, btnY, 110, LOG_BTN_H, TRUE);
 	}
 	int gridW = rc.right - 12 - GRID_X;
 	if (gridW < 100)
@@ -329,7 +358,10 @@ static void layoutBottom(HWND hwnd) {
 	g_gridRect.right = GRID_X + gridW;
 	g_gridRect.bottom = GRID_TOP + gridH;
 	computeLayout(g_chunkStates.size());
-	InvalidateRect(hwnd, &g_gridRect, FALSE);
+	/** repaint the whole client area, not just the new grid rect: when the
+	 * grid shrinks or moves, stale block pixels would otherwise stay where
+	 * the grid used to be (the sectors appearing out of place) */
+	InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void setLogVisible(bool visible) {
@@ -337,6 +369,48 @@ static void setLogVisible(bool visible) {
 	ShowWindow(g_logEdit, visible ? SW_SHOWNORMAL : SW_HIDE);
 	SetWindowTextA(g_logButton, visible ? "Log  \x96  hide" : "Log  \x96  show");
 	layoutBottom(g_main);
+	if (visible && g_logEdit) {
+		/** show the latest line right away: the log may have filled up
+		 * while it was hidden, so jump to the bottom when it appears */
+		int len = GetWindowTextLengthA(g_logEdit);
+		SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
+		SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+	}
+}
+
+/** reflow the top control rows with the client width: the device and the
+ * platform dropdowns stretch across the whole row and the run/stress
+ * buttons stay glued to the right edge, so resizing the window moves the
+ * elements into the extra space instead of leaving it empty. Called on
+ * every resize and once at startup. */
+static void layoutTop(HWND hwnd) {
+	RECT rc;
+	GetClientRect(hwnd, &rc);
+	int w = rc.right;
+	int comboW = w - 72 - 12; /** from x 72 to the right margin */
+	if (comboW < 100)
+		comboW = 100;
+	if (g_deviceCombo)
+		MoveWindow(g_deviceCombo, 72, 10, comboW, 300, TRUE);
+	if (g_platformCombo)
+		MoveWindow(g_platformCombo, 72, 38, comboW, 300, TRUE);
+	// the run/stress buttons keep their size and hug the right edge
+	if (g_stressButton) {
+		int stressX = w - 12 - 116;
+		MoveWindow(g_stressButton, stressX, 66, 116, 28, TRUE);
+		int runX = stressX - 6 - 100;
+		if (g_runButton)
+			MoveWindow(g_runButton, runX, 66, 100, 28, TRUE);
+		// the PTX selector fills the gap between the backend group and
+		// the run button (hidden for the other backends, so stretching
+		// it unconditionally is harmless)
+		if (g_cudaCombo) {
+			int ptxW = runX - 12 - 308;
+			if (ptxW < 120)
+				ptxW = 120;
+			MoveWindow(g_cudaCombo, 308, 70, ptxW, 300, TRUE);
+		}
+	}
 }
 
 static BackendKind selectedBackend() {
@@ -358,14 +432,16 @@ static const char *backendName(BackendKind b) {
 	}
 }
 
-/** show the PTX era selector for CUDA and the agent selector for ROCm,
- * hide both for the other backends */
+/** show the PTX era selector for CUDA, hide it for the other backends;
+ * the device dropdown only applies to OpenCL (the other backends pick
+ * their device in the platform dropdown), and the platform dropdown is
+ * rebuilt for the selected backend's device list */
 static void updateBackendSelectors() {
 	BackendKind b = selectedBackend();
 	ShowWindow(g_cudaLabel, b == BACKEND_CUDA ? SW_SHOWNORMAL : SW_HIDE);
 	ShowWindow(g_cudaCombo, b == BACKEND_CUDA ? SW_SHOWNORMAL : SW_HIDE);
-	ShowWindow(g_rocmLabel, b == BACKEND_ROCM ? SW_SHOWNORMAL : SW_HIDE);
-	ShowWindow(g_rocmCombo, b == BACKEND_ROCM ? SW_SHOWNORMAL : SW_HIDE);
+	EnableWindow(g_deviceCombo, b == BACKEND_OPENCL);
+	rebuildPlatformCombo();
 }
 
 /** the red >4 cores warning is only shown while simultaneous chunks are
@@ -458,30 +534,26 @@ static void redrawGrid() {
 static std::vector<BackendDeviceInfo> backendDevices(BackendKind kind);
 
 /** global memory in bytes of the device the current selection points at,
- * 0 when nothing usable is selected. With the ROCm agent selector the
- * selected agent counts, otherwise the OpenCL dropdown decides, with a
- * fallback to the first device of the selected backend. */
+ * 0 when nothing usable is selected. The non-OpenCL backends pick their
+ * device in the platform dropdown (its list is that backend's devices),
+ * OpenCL uses the platform + device dropdowns. */
 static unsigned long long selectedDeviceMem() {
 	unsigned long long deviceMem = 0;
 	BackendKind backend = selectedBackend();
-	if (backend == BACKEND_ROCM) {
-		int rs = (int) SendMessageA(g_rocmCombo, CB_GETCURSEL, 0, 0);
-		if (rs >= 0 && rs < (int) g_rocmDevices.size())
-			return g_rocmDevices[rs].globalMem;
-	}
 	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
+	if (backend != BACKEND_OPENCL) {
+		// the platform dropdown lists this backend's devices
+		if (p != CB_ERR && p < (int) g_backendDevs[backend].size())
+			return g_backendDevs[backend][p].globalMem;
+		if (!g_backendDevs[backend].empty())
+			return g_backendDevs[backend][0].globalMem;
+		return 0;
+	}
 	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
 	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
 		const PlatformEntry &pe = g_platforms[p];
 		if (d < (int) pe.devices.size())
 			deviceMem = pe.devices[d].globalMem;
-	}
-	if (deviceMem == 0 && backend != BACKEND_OPENCL) {
-		// no OpenCL device selected: fall back to the first device of the
-		// selected backend, CUDA/ROCm/Vulkan work without an OpenCL entry
-		std::vector<BackendDeviceInfo> list = backendDevices(backend);
-		if (!list.empty())
-			deviceMem = list[0].globalMem;
 	}
 	return deviceMem;
 }
@@ -791,9 +863,10 @@ struct BenchJob {
 	/** CUDA PTX era selection: 0 = auto (full ladder, newest first),
 	 * 1..3 = fixed rung (see CUDA_PTX_* constants) */
 	int ptxRung;
-	/** ROCm agent index from the agent selector, -1 = map from the
-	 * OpenCL dropdown like before */
-	int rocmDevice;
+	/** device index of the selected backend, taken from the platform
+	 * dropdown (which lists that backend's devices); -1 = map from the
+	 * OpenCL device name as a fallback */
+	int backendDevice;
 	/** stress test: continuous fill+verify passes until stopped */
 	bool stress;
 };
@@ -849,7 +922,9 @@ static DWORD WINAPI benchThread(LPVOID param) {
 		try {
 			int result = 1;
 			if (job->backend == BACKEND_CUDA) {
-				int idx = mapDeviceIndex(BACKEND_CUDA, job->deviceName);
+				// the platform dropdown picked the CUDA device directly
+				int idx = job->backendDevice >= 0 ? job->backendDevice
+						: mapDeviceIndex(BACKEND_CUDA, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no CUDA device found)" << std::endl;
 				else
@@ -857,8 +932,8 @@ static DWORD WINAPI benchThread(LPVOID param) {
 							os, observer, job->parallel, job->ptxRung,
 							job->stress);
 			} else if (job->backend == BACKEND_ROCM) {
-				// the agent selector wins over the OpenCL name mapping
-				int idx = job->rocmDevice >= 0 ? job->rocmDevice
+				// the platform dropdown picked the ROCm agent directly
+				int idx = job->backendDevice >= 0 ? job->backendDevice
 						: mapDeviceIndex(BACKEND_ROCM, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no ROCm device found)" << std::endl;
@@ -866,7 +941,8 @@ static DWORD WINAPI benchThread(LPVOID param) {
 					result = rocmBackend::run(idx, job->chunkMB, job->repeats,
 							os, observer, 0, job->parallel, job->stress);
 			} else if (job->backend == BACKEND_VULKAN) {
-				int idx = mapDeviceIndex(BACKEND_VULKAN, job->deviceName);
+				int idx = job->backendDevice >= 0 ? job->backendDevice
+						: mapDeviceIndex(BACKEND_VULKAN, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no Vulkan device found)" << std::endl;
 				else
@@ -899,6 +975,18 @@ static DWORD WINAPI benchThread(LPVOID param) {
 	return 0;
 }
 
+/** probe result of the non OpenCL backends: device lists and the running
+ * versions, enumerated off the UI thread and handed to the message loop */
+struct BackendProbeResult {
+	std::vector<BackendDeviceInfo> cuda;
+	std::vector<BackendDeviceInfo> rocm;
+	std::vector<BackendDeviceInfo> vulkan;
+	int cudaDriverVersion; /** 0 = unknown */
+	std::string rocmVersion;
+	BackendProbeResult() : cudaDriverVersion(0) {
+	}
+};
+
 /** OpenCL enumeration + backend probing run off the UI thread */
 static DWORD WINAPI enumThread(LPVOID param) {
 	(void) param;
@@ -906,10 +994,13 @@ static DWORD WINAPI enumThread(LPVOID param) {
 			new std::vector<PlatformEntry>(OclEngine::enumeratePlatforms());
 	PostMessageA(g_main, WM_APP_PLATFORMS, 0, (LPARAM) box);
 	// probe the non OpenCL backends (driver calls, keep them off the UI thread)
+	BackendProbeResult *probe = new BackendProbeResult;
 	int flags = 0;
-	if (cudaBackend::available())
+	if (cudaBackend::available()) {
 		flags |= 1;
-	else {
+		probe->cuda = cudaBackend::enumerate();
+		probe->cudaDriverVersion = cudaBackend::driverVersion();
+	} else {
 		// say why the CUDA radio stays disabled, so an unusual card
 		// (e.g. a CMP 170HX on a patched driver) is diagnosable from
 		// the log instead of just showing a greyed out button
@@ -920,11 +1011,16 @@ static DWORD WINAPI enumThread(LPVOID param) {
 			PostMessageA(g_main, WM_APP_BACKENDNOTE, 0, (LPARAM) note);
 		}
 	}
-	if (rocmBackend::available())
+	if (rocmBackend::available()) {
 		flags |= 2;
-	if (vulkanBackend::available())
+		probe->rocm = rocmBackend::enumerate();
+		probe->rocmVersion = rocmBackend::versionString();
+	}
+	if (vulkanBackend::available()) {
 		flags |= 4;
-	PostMessageA(g_main, WM_APP_BACKENDS, flags, 0);
+		probe->vulkan = vulkanBackend::enumerate();
+	}
+	PostMessageA(g_main, WM_APP_BACKENDS, flags, (LPARAM) probe);
 	return 0;
 }
 
@@ -950,27 +1046,75 @@ static void fillDeviceCombo(int platformIdx) {
 	EnableWindow(g_deviceCombo, !pe.devices.empty());
 }
 
-static void fillPlatformCombo() {
+/** CUDA driver version (e.g. 12060) as "CUDA 12.6", empty when unknown */
+static std::string cudaVersionLabel() {
+	if (g_cudaDriverVersion <= 0)
+		return std::string();
+	char buf[32];
+	snprintf(buf, sizeof(buf), "CUDA %d.%d", g_cudaDriverVersion / 1000,
+			(g_cudaDriverVersion % 1000) / 10);
+	return std::string(buf);
+}
+
+/** (re)fill the platform dropdown for the selected backend:
+ * - OpenCL: the OpenCL platforms (with their version)
+ * - CUDA/ROCm/Vulkan: that backend's devices, each entry carrying the
+ *   running backend's version (CUDA driver / ROCm runtime), so the GPU
+ *   and the stack it runs on are visible in one place
+ * The device dropdown only applies to OpenCL; the other backends pick
+ * their device here. */
+static void rebuildPlatformCombo() {
+	BackendKind backend = selectedBackend();
 	SendMessageA(g_platformCombo, CB_RESETCONTENT, 0, 0);
 	SendMessageA(g_deviceCombo, CB_RESETCONTENT, 0, 0);
-	for (size_t i = 0; i < g_platforms.size(); i++) {
-		const PlatformEntry &pe = g_platforms[i];
-		std::string label = "[" + std::to_string(i) + "] " + pe.name + " ("
-				+ pe.vendor + ")";
-		SendMessageA(g_platformCombo, CB_ADDSTRING, 0, (LPARAM) label.c_str());
+	if (backend == BACKEND_OPENCL) {
+		for (size_t i = 0; i < g_platforms.size(); i++) {
+			const PlatformEntry &pe = g_platforms[i];
+			std::string label = "[" + std::to_string(i) + "] " + pe.name
+					+ " (" + pe.vendor;
+			if (!pe.version.empty())
+				label += ", " + pe.version;
+			label += ")";
+			SendMessageA(g_platformCombo, CB_ADDSTRING, 0,
+					(LPARAM) label.c_str());
+		}
+		if (!g_platforms.empty()) {
+			SendMessageA(g_platformCombo, CB_SETCURSEL, 0, 0);
+			fillDeviceCombo(0);
+			EnableWindow(g_deviceCombo, TRUE);
+			EnableWindow(g_runButton, TRUE);
+			setStatus("Ready");
+			rebuildGrid();
+		} else {
+			// no OpenCL platform: a present CUDA/ROCm/Vulkan backend can
+			// still run the test, so keep Run enabled when the probe found
+			// one; the device dropdown stays empty for OpenCL
+			EnableWindow(g_deviceCombo, FALSE);
+			EnableWindow(g_runButton, (g_backendFlags & 7) != 0);
+			setStatus("No OpenCL platforms found");
+		}
+		return;
 	}
-	if (!g_platforms.empty()) {
+	// non-OpenCL backend: its device list, with the running version
+	std::vector<BackendDeviceInfo> &list = g_backendDevs[backend];
+	std::string ver = backend == BACKEND_CUDA ? cudaVersionLabel()
+			: (backend == BACKEND_ROCM && !g_rocmVersion.empty()
+					? "ROCm " + g_rocmVersion : std::string());
+	for (size_t i = 0; i < list.size(); i++) {
+		std::string label = list[i].name + " (";
+		if (!ver.empty())
+			label += ver + ", ";
+		label += std::to_string(list[i].globalMem / (1024ull * 1024ull))
+				+ " MB)";
+		SendMessageA(g_platformCombo, CB_ADDSTRING, 0,
+				(LPARAM) label.c_str());
+	}
+	if (!list.empty())
 		SendMessageA(g_platformCombo, CB_SETCURSEL, 0, 0);
-		fillDeviceCombo(0);
-		EnableWindow(g_runButton, TRUE);
-		setStatus("Ready");
-		rebuildGrid();
-	} else {
-		// no OpenCL platform: a present CUDA/ROCm/Vulkan backend can still
-		// run the test, so keep Run enabled when the probe found one
-		EnableWindow(g_runButton, (g_backendFlags & 7) != 0);
-		setStatus("No OpenCL platforms found");
-	}
+	EnableWindow(g_deviceCombo, FALSE); /** the platform list picks the device */
+	EnableWindow(g_runButton, !list.empty());
+	setStatus(list.empty() ? "No devices for this backend" : "Ready");
+	rebuildGrid();
 }
 
 // ----------------------------------------------------------------- run logic
@@ -1010,18 +1154,25 @@ static void startBenchmark(bool stress) {
 	 * the result when the test finishes (WM_APP_DONE) */
 	setStatus(stress ? "Running stress test..." : "Running benchmark...");
 
-	// OpenCL device name, used to map the selection onto CUDA/ROCm devices.
-	// p/d are CB_ERR (-1) when nothing is selected, so both need a lower
-	// bound check before indexing g_platforms with them.
+	// the selected device's name: OpenCL maps the platform + device
+	// dropdowns onto the CUDA/ROCm device lists by name; the other
+	// backends pick their device in the platform dropdown directly, whose
+	// index then is the device index. p/d are CB_ERR (-1) when nothing is
+	// selected, so both need a lower bound check before indexing.
 	std::string deviceName;
-	if (p >= 0 && d >= 0 && p < (int) g_platforms.size()
-			&& d < (int) g_platforms[p].devices.size())
-		deviceName = g_platforms[p].devices[d].name;
+	if (backend == BACKEND_OPENCL) {
+		if (p >= 0 && d >= 0 && p < (int) g_platforms.size()
+				&& d < (int) g_platforms[p].devices.size())
+			deviceName = g_platforms[p].devices[d].name;
+	} else if (p >= 0 && p < (int) g_backendDevs[backend].size())
+		deviceName = g_backendDevs[backend][p].name;
 
 	appendLog("================================================================");
 	appendLog(std::string(stress ? "Stress test: " : "Run: ")
-			+ "platform " + std::to_string(p) + ", device "
-			+ std::to_string(d) + ", backend " + backendName(backend)
+			+ "backend " + backendName(backend)
+			+ (deviceName.empty()
+					? ", device (none selected)"
+					: ", device " + deviceName)
 			+ ", chunk " + std::to_string(chunkMB) + " MB, repeats "
 			+ std::to_string(BENCH_REPEATS) + ", "
 			+ (parallel > 1
@@ -1092,8 +1243,11 @@ static void startBenchmark(bool stress) {
 	// PTX era selection from the CUDA version selector
 	job->ptxRung = (int) SendMessageA(g_cudaCombo, CB_GETITEMDATA,
 			(WPARAM) SendMessageA(g_cudaCombo, CB_GETCURSEL, 0, 0), 0);
-	// ROCm agent selection from the agent selector, -1 when nothing chosen
-	job->rocmDevice = (int) SendMessageA(g_rocmCombo, CB_GETCURSEL, 0, 0);
+	// device index for the non-OpenCL backends: the platform dropdown
+	// lists that backend's devices, so its selection is the device index;
+	// -1 makes benchThread fall back to the device name mapping
+	job->backendDevice = backend == BACKEND_OPENCL ? -1
+			: (p >= 0 && p < (int) g_backendDevs[backend].size() ? p : -1);
 	job->stress = stress;
 	CreateThread(NULL, 0, benchThread, job, 0, NULL);
 }
@@ -1136,36 +1290,38 @@ static void createControls(HWND hwnd) {
 	HFONT uiFont = makeFont("Segoe UI", 9, false, VARIABLE_PITCH | FF_SWISS);
 	g_logFont = makeFont("Consolas", 10, false, FIXED_PITCH | FF_MODERN);
 
-	// --- row 1: platform + device dropdowns
-	makeControl("STATIC", "Platform:", SS_LEFT, 12, 14, 58, 16, hwnd, 0,
-			uiFont);
-	g_platformCombo = makeControl("COMBOBOX", "",
-			CBS_DROPDOWNLIST | WS_VSCROLL, 72, 10, 300, 300, hwnd,
-			ID_PLATFORM_COMBO, uiFont);
-	makeControl("STATIC", "Device:", SS_LEFT, 388, 14, 46, 16, hwnd, 0,
+	// --- row 1: device dropdown (the selected device sits on top)
+	makeControl("STATIC", "Device:", SS_LEFT, 12, 14, 58, 16, hwnd, 0,
 			uiFont);
 	g_deviceCombo = makeControl("COMBOBOX", "",
-			CBS_DROPDOWNLIST | WS_VSCROLL, 436, 10, 328, 300, hwnd,
+			CBS_DROPDOWNLIST | WS_VSCROLL, 72, 10, 300, 300, hwnd,
 			ID_DEVICE_COMBO, uiFont);
 
-	// --- row 2: backend toggle group + conditional selectors + run buttons
-	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 38, 252, 44, hwnd,
+	// --- row 2: platform dropdown, directly under the device
+	makeControl("STATIC", "Platform:", SS_LEFT, 12, 42, 58, 16, hwnd, 0,
+			uiFont);
+	g_platformCombo = makeControl("COMBOBOX", "",
+			CBS_DROPDOWNLIST | WS_VSCROLL, 72, 38, 300, 300, hwnd,
+			ID_PLATFORM_COMBO, uiFont);
+
+	// --- row 3: backend toggle group + conditional selectors + run buttons
+	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 66, 252, 44, hwnd,
 			0, uiFont);
 	g_radioOpencl = makeControl("BUTTON", "OpenCL",
-			BS_AUTORADIOBUTTON | WS_GROUP, 22, 54, 60, 18, hwnd, ID_RADIO_OPENCL,
+			BS_AUTORADIOBUTTON | WS_GROUP, 22, 82, 60, 18, hwnd, ID_RADIO_OPENCL,
 			uiFont);
-	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 84, 54,
+	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 84, 82,
 			50, 18, hwnd, ID_RADIO_CUDA, uiFont);
-	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 136, 54,
+	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 136, 82,
 			54, 18, hwnd, ID_RADIO_ROCM, uiFont);
 	g_radioVulkan = makeControl("BUTTON", "Vulkan", BS_AUTORADIOBUTTON, 192,
-			54, 62, 18, hwnd, ID_RADIO_VULKAN, uiFont);
+			82, 62, 18, hwnd, ID_RADIO_VULKAN, uiFont);
 	SendMessageA(g_radioOpencl, BM_SETCHECK, BST_CHECKED, 0);
 
 	// CUDA version selector (PTX era), only visible for the CUDA backend
-	g_cudaLabel = makeControl("STATIC", "PTX:", SS_LEFT, 276, 46, 30, 16,
+	g_cudaLabel = makeControl("STATIC", "PTX:", SS_LEFT, 276, 74, 30, 16,
 			hwnd, 0, uiFont);
-	g_cudaCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 308, 42, 206,
+	g_cudaCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 308, 70, 206,
 			300, hwnd, ID_CUDA_COMBO, uiFont);
 	{
 		struct { const char *label; int rung; } ptxChoices[] = {
@@ -1186,39 +1342,37 @@ static void createControls(HWND hwnd) {
 	ShowWindow(g_cudaLabel, SW_HIDE);
 	ShowWindow(g_cudaCombo, SW_HIDE);
 
-	// ROCm agent selector, only visible for the ROCm backend; the entries
-	// are filled once the backend probe found AMD hardware
-	g_rocmLabel = makeControl("STATIC", "Agent:", SS_LEFT, 276, 46, 40, 16,
-			hwnd, 0, uiFont);
-	g_rocmCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL,
-			318, 42, 196, 300, hwnd, ID_ROCM_COMBO, uiFont);
-	ShowWindow(g_rocmLabel, SW_HIDE);
-	ShowWindow(g_rocmCombo, SW_HIDE);
-
+	/** the ROCm agent selector is gone: the platform dropdown lists the
+	 * selected backend's devices (ROCm agents included) with the running
+	 * backend's version, so one selector covers every backend */
 	g_runButton = makeControl("BUTTON", "Run Test", BS_DEFPUSHBUTTON, 526,
-			42, 100, 28, hwnd, ID_RUN_BUTTON, uiFont);
+			66, 100, 28, hwnd, ID_RUN_BUTTON, uiFont);
 	g_stressButton = makeControl("BUTTON", "Stress Test", BS_PUSHBUTTON, 630,
-			42, 116, 28, hwnd, ID_STRESS_BUTTON, uiFont);
+			66, 116, 28, hwnd, ID_STRESS_BUTTON, uiFont);
 	EnableWindow(g_runButton, FALSE); // until platforms are enumerated
 	EnableWindow(g_stressButton, FALSE); // until the backend probe is done
 
-	// --- row 3: chunk size + simultaneous chunks + log toggle
-	makeControl("STATIC", "Chunk size:", SS_LEFT, 12, 84, 70, 16, hwnd, 0,
+	// --- row 4: chunk size + simultaneous chunks
+	makeControl("STATIC", "Chunk size:", SS_LEFT, 12, 118, 70, 16, hwnd, 0,
 			uiFont);
-	g_chunkCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 84, 80, 92,
+	g_chunkCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 84, 114, 92,
 			300, hwnd, ID_CHUNK_COMBO, uiFont);
 	g_simulCheck = makeControl("BUTTON", "Simultaneous chunks",
-			BS_AUTOCHECKBOX, 188, 82, 148, 20, hwnd, ID_SIMUL_CHECK, uiFont);
+			BS_AUTOCHECKBOX, 188, 116, 148, 20, hwnd, ID_SIMUL_CHECK, uiFont);
 	SendMessageA(g_simulCheck, BM_SETCHECK, BST_UNCHECKED, 0);
-	g_simulCores = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 338, 80, 50,
+	g_simulCores = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 338, 114, 50,
 			300, hwnd, ID_SIMUL_CORES, uiFont);
 	{
+		/** the dropdown starts at 2 chunks (simultaneous needs more than
+		 * one to do anything) and reaches all system cores; single core
+		 * machines keep the lone "1" entry */
 		unsigned n = std::thread::hardware_concurrency();
 		if (n == 0)
 			n = 1;
 		if (n > 64)
 			n = 64; /** a dropdown beyond that is not usable */
-		for (unsigned i = 1; i <= n; i++) {
+		unsigned first = n >= 2 ? 2 : 1;
+		for (unsigned i = first; i <= n; i++) {
 			int idx = (int) SendMessageA(g_simulCores, CB_ADDSTRING, 0,
 					(LPARAM) std::to_string(i).c_str());
 			SendMessageA(g_simulCores, CB_SETITEMDATA, idx, (int) i);
@@ -1227,7 +1381,9 @@ static void createControls(HWND hwnd) {
 		}
 	}
 	EnableWindow(g_simulCores, FALSE); /** until the checkbox is checked */
-	makeControl("STATIC", "cores", SS_LEFT, 392, 84, 34, 16, hwnd, 0, uiFont);
+	makeControl("STATIC", "cores", SS_LEFT, 392, 118, 34, 16, hwnd, 0, uiFont);
+	/** the log toggle button is positioned by layoutBottom() between the
+	 * chunk grid and the log window (over the log console) */
 	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON,
 			664, 80, 92, 26, hwnd, ID_LOG_BUTTON, uiFont);
 
@@ -1238,7 +1394,7 @@ static void createControls(HWND hwnd) {
 	g_simulWarning = makeControl("STATIC",
 			"[WARNING: more than 4 simultaneous chunks may cause stability "
 			"issues, or even crash your system]",
-			SS_OWNERDRAW | SS_NOPREFIX, 12, 102, 740, 16, hwnd,
+			SS_OWNERDRAW | SS_NOPREFIX, 12, 146, 740, 16, hwnd,
 			ID_SIMUL_WARN, g_warnFont);
 	ShowWindow(g_simulWarning, SW_HIDE);
 
@@ -1268,6 +1424,7 @@ static void createControls(HWND hwnd) {
 	g_chunkBrushes[CS_FAILED] = CreateSolidBrush(COLOR_CHUNK_FAILED);
 	g_chunkPen = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
 
+	layoutTop(hwnd);
 	layoutBottom(hwnd);
 	rebuildGrid();
 }
@@ -1291,6 +1448,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			int h = 24;
 			MoveWindow(g_status, 0, rc.bottom - h, rc.right, h, TRUE);
 		}
+		// the device/platform dropdowns stretch and the run/stress
+		// buttons follow the right edge with the client width
+		layoutTop(hwnd);
 		// the chunk grid, the log and the "log to file" row stretch with
 		// the client area, the block map scales along with them
 		layoutBottom(hwnd);
@@ -1379,23 +1539,25 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		}
 		if (id == ID_RADIO_OPENCL || id == ID_RADIO_CUDA
 				|| id == ID_RADIO_ROCM || id == ID_RADIO_VULKAN) {
-			// the backend specific selectors appear and disappear with
-			// the selection, and the chunk map is sized from the
-			// selected backend's device memory
+			// the backend specific selectors appear and disappear with the
+			// selection, the platform dropdown is rebuilt for the new
+			// backend's device list, and the chunk map is sized from the
+			// selected device's memory (rebuildPlatformCombo does that)
 			updateBackendSelectors();
-			if (!g_running)
-				rebuildGrid();
 			return 0;
 		}
 		if (id == ID_PLATFORM_COMBO && code == CBN_SELCHANGE) {
-			fillDeviceCombo((int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0,
-					0));
+			// OpenCL: the platform decides which devices the device
+			// dropdown offers; the other backends list their devices here
+			if (selectedBackend() == BACKEND_OPENCL)
+				fillDeviceCombo((int) SendMessageA(g_platformCombo,
+						CB_GETCURSEL, 0, 0));
 			if (!g_running)
 				rebuildGrid();
 			return 0;
 		}
-		if ((id == ID_DEVICE_COMBO || id == ID_CHUNK_COMBO
-				|| id == ID_ROCM_COMBO) && code == CBN_SELCHANGE) {
+		if ((id == ID_DEVICE_COMBO || id == ID_CHUNK_COMBO)
+				&& code == CBN_SELCHANGE) {
 			if (!g_running)
 				rebuildGrid();
 			return 0;
@@ -1407,7 +1569,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		std::unique_ptr<std::vector<PlatformEntry> > box(
 				(std::vector<PlatformEntry> *) lParam);
 		g_platforms = std::move(*box);
-		fillPlatformCombo();
+		rebuildPlatformCombo();
 		return 0;
 	}
 
@@ -1459,21 +1621,24 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		EnableWindow(g_radioRocm, (wParam & 2) != 0);
 		EnableWindow(g_radioVulkan, (wParam & 4) != 0);
 		g_backendFlags = (unsigned) wParam;
-		// fill the ROCm agent selector: AMD GPUs become selectable even
-		// when no OpenCL platform exists on the machine
-		if (wParam & 2) {
-			g_rocmDevices = rocmBackend::enumerate();
-			SendMessageA(g_rocmCombo, CB_RESETCONTENT, 0, 0);
-			for (size_t i = 0; i < g_rocmDevices.size(); i++) {
-				std::string label = g_rocmDevices[i].name + " ("
-						+ std::to_string(g_rocmDevices[i].globalMem
-								/ (1024ull * 1024ull)) + " MB)";
-				SendMessageA(g_rocmCombo, CB_ADDSTRING, 0,
-						(LPARAM) label.c_str());
-			}
-			if (!g_rocmDevices.empty())
-				SendMessageA(g_rocmCombo, CB_SETCURSEL, 0, 0);
+		/** the probe thread enumerated the device lists and versions off
+		 * the UI thread; take ownership of the result and cache it: the
+		 * platform dropdown shows the list of the selected backend, with
+		 * the CUDA driver / ROCm runtime version in every entry */
+		std::unique_ptr<BackendProbeResult> probe(
+				(BackendProbeResult *) lParam);
+		if (wParam & 1) {
+			g_backendDevs[BACKEND_CUDA] = probe->cuda;
+			g_cudaDriverVersion = probe->cudaDriverVersion;
 		}
+		if (wParam & 2) {
+			g_backendDevs[BACKEND_ROCM] = probe->rocm;
+			g_rocmVersion = probe->rocmVersion;
+		}
+		if (wParam & 4)
+			g_backendDevs[BACKEND_VULKAN] = probe->vulkan;
+		/** rebuild the platform dropdown for the selected backend (its
+		 * device list may have just arrived) */
 		updateBackendSelectors();
 		// Run stays possible when a non-OpenCL backend is present even if
 		// this machine has no OpenCL platform at all; the stress test runs
@@ -1510,6 +1675,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		// double buffered painting of the chunk grid, clipped to the grid area
 		PAINTSTRUCT ps;
 		HDC hdc = BeginPaint(hwnd, &ps);
+		/** erase the update region first: after a resize or a log
+		 * toggle the grid moves or shrinks, and the block pixels that
+		 * stay where the grid used to be would read as sectors in the
+		 * wrong place; the update region carries them away
+		 * (WS_CLIPCHILDREN keeps the erase off the child controls) */
+		FillRect(hdc, &ps.rcPaint, GetSysColorBrush(COLOR_BTNFACE));
 		if (g_gridRect.right > g_gridRect.left
 				&& g_gridRect.bottom > g_gridRect.top) {
 			HRGN clip = CreateRectRgnIndirect(&g_gridRect);
@@ -1596,9 +1767,12 @@ wc.hInstance = hInstance;
 wc.lpszClassName = "poclmembenchGui";
 	RegisterClassA(&wc);
 
+	/** WS_CLIPCHILDREN: the chunk grid is painted by the main window into
+	 * the gaps between the child controls; without it a repaint could
+	 * draw over the dropdowns, the buttons and the log window */
 	HWND hwnd = CreateWindowExA(0, wc.lpszClassName, APP_TITLE,
-			WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, WINDOW_W,
-			WINDOW_H, NULL, NULL, hInstance, NULL);
+			WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
+			CW_USEDEFAULT, WINDOW_W, WINDOW_H, NULL, NULL, hInstance, NULL);
 	if (!hwnd)
 		return 1;
 

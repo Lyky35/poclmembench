@@ -538,6 +538,16 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		}
 		out << types.str() << std::endl;
 	}
+	/**
+	 * Vulkan exposes the heap sizes but not how much of a heap the
+	 * desktop or other processes already hold, so there is no "VRAM in
+	 * use" figure to report and no free-memory figure to size the run
+	 * from; the allocation stops on its own when vkAllocateMemory fails.
+	 * Say so, so the missing figure reads as a platform limit: failing
+	 * chunks are still clustered by their address ranges (or MB offsets).
+	 */
+	out << "VRAM: Vulkan reports heap sizes but no free-memory API; the"
+			" allocation stops when the heap is exhausted" << std::endl;
 
 	// VK_KHR_buffer_device_address: the GPU address of every chunk
 	// buffer, so the VRAM diagnostics can cluster failing chunks by
@@ -671,6 +681,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		s.release();
 		return 1;
 	}
+	bool bufAddrAdvertised = haveBufAddr;
 	if (haveBufAddr) {
 		g_vk.vkGetBufferDeviceAddress =
 				(PFN_vkGetBufferDeviceAddress) g_vk.vkGetDeviceProcAddr(
@@ -682,8 +693,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		}
 	}
 	if (!haveBufAddr)
-		out << "buffer device addresses: VK_KHR_buffer_device_address not"
-				" available, the VRAM diagnostics cluster by MB offsets"
+		out << "buffer device addresses: VK_KHR_buffer_device_address "
+				<< (bufAddrAdvertised
+						? "advertised but not dispatchable by this driver"
+						: "not available on this device")
+				<< ", the VRAM diagnostics cluster by MB offsets"
+				<< std::endl;
+	else
+		out << "buffer device addresses: VK_KHR_buffer_device_address "
+				"active, every chunk line carries its GPU address range"
 				<< std::endl;
 	std::vector<VkQueue> workerQueues(queueWant);
 	for (uint32_t q = 0; q < queueWant; q++)

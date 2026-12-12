@@ -25,6 +25,11 @@ bool available();
 /** all ROCm devices, empty when unavailable */
 std::vector<BackendDeviceInfo> enumerate();
 
+/** HIP runtime version as "X.Y.Z" (e.g. "6.2.4"), empty when the runtime
+ * is not usable or does not report a version. The GUI shows it next to
+ * the platform selector. */
+std::string versionString();
+
 /**
  * Run the fill benchmark on one ROCm device, same semantics as
  * cudaBackend::run() / OclEngine::RunBench1().
