@@ -3,7 +3,9 @@
 //
 // Talks to the NVIDIA driver through nvcuda.dll which is loaded dynamically
 // at runtime (LoadLibrary + GetProcAddress), so linking needs no CUDA SDK.
-// The fill kernel arrives as embedded PTX and is JIT compiled by the driver.
+// The fill kernel arrives as embedded PTX (four variants, see
+// CudaKernelPTX.hpp) and is JIT compiled by the driver; the PTX ladder
+// covers NVIDIA drivers from CUDA 5.0 (2013) up and GPUs from Kepler up.
 // ---------------------------------------------------------------------------
 #include <windows.h>
 #include <atomic>
@@ -61,6 +63,21 @@ typedef CUresult (*PFN_cuCtxPopCurrent)(CUcontext *);
 typedef const char * (*PFN_cuGetErrorString)(CUresult);
 typedef CUresult (*PFN_cuDriverGetVersion)(int *);
 typedef CUresult (*PFN_cuDeviceGetAttribute)(int *, int, CUdevice);
+typedef CUresult (*PFN_cuCtxSynchronize)(void);
+
+/** the first export that exists. Functions whose signature changed for
+ * 64 bit Windows got a _v2 suffix in CUDA 4.0; the plain names are the
+ * pre 4.0 originals and some of them are gone from recent nvcuda.dll,
+ * while the _v2 names are missing from drivers older than CUDA 4.0 -
+ * trying both keeps one binary working from CUDA 5.0 drivers to the
+ * present */
+static FARPROC loadSym(HMODULE dll, const char *first,
+		const char *second = NULL) {
+	FARPROC p = GetProcAddress(dll, first);
+	if (!p && second)
+		p = GetProcAddress(dll, second);
+	return p;
+}
 typedef CUresult (*PFN_cuLaunchKernel)(CUfunction, unsigned, unsigned,
 		unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **,
 		void **);
@@ -95,6 +112,8 @@ struct CudaApi {
 	/** diagnostics only, optional */
 	PFN_cuDriverGetVersion cuDriverGetVersion;
 	PFN_cuDeviceGetAttribute cuDeviceGetAttribute;
+	/** optional; NULL skips the kernel validation launch */
+	PFN_cuCtxSynchronize cuCtxSynchronize;
 
 	CudaApi() :
 			dll(NULL), cuInit(NULL), cuDeviceGetCount(NULL), cuDeviceGet(NULL),
@@ -107,7 +126,7 @@ struct CudaApi {
 			cuEventDestroy(NULL), cuMemcpyDtoH(NULL), cuLaunchKernel(NULL),
 		cuCtxPushCurrent(NULL), cuCtxPopCurrent(NULL),
 		cuGetErrorString(NULL), cuDriverGetVersion(NULL),
-		cuDeviceGetAttribute(NULL) {
+		cuDeviceGetAttribute(NULL), cuCtxSynchronize(NULL) {
 	}
 
 	bool load() {
@@ -116,65 +135,58 @@ struct CudaApi {
 		dll = LoadLibraryA("nvcuda.dll");
 		if (!dll)
 			return false;
-		cuInit = (PFN_cuInit) GetProcAddress(dll, "cuInit");
-		cuDeviceGetCount = (PFN_cuDeviceGetCount) GetProcAddress(dll,
+		cuInit = (PFN_cuInit) loadSym(dll, "cuInit");
+		cuDeviceGetCount = (PFN_cuDeviceGetCount) loadSym(dll,
 				"cuDeviceGetCount");
-		cuDeviceGet = (PFN_cuDeviceGet) GetProcAddress(dll, "cuDeviceGet");
-		cuDeviceGetName = (PFN_cuDeviceGetName) GetProcAddress(dll,
+		cuDeviceGet = (PFN_cuDeviceGet) loadSym(dll, "cuDeviceGet");
+		cuDeviceGetName = (PFN_cuDeviceGetName) loadSym(dll,
 				"cuDeviceGetName");
-		cuDeviceTotalMem = (PFN_cuDeviceTotalMem) GetProcAddress(dll,
-				"cuDeviceTotalMem_v2");
-		cuCtxCreate = (PFN_cuCtxCreate) GetProcAddress(dll, "cuCtxCreate_v2");
-		cuCtxDestroy = (PFN_cuCtxDestroy) GetProcAddress(dll, "cuCtxDestroy_v2");
-		cuMemAlloc = (PFN_cuMemAlloc) GetProcAddress(dll, "cuMemAlloc_v2");
-		cuMemFree = (PFN_cuMemFree) GetProcAddress(dll, "cuMemFree_v2");
-		cuModuleLoadData = (PFN_cuModuleLoadData) GetProcAddress(dll,
+		cuDeviceTotalMem = (PFN_cuDeviceTotalMem) loadSym(dll,
+				"cuDeviceTotalMem_v2", "cuDeviceTotalMem");
+		cuCtxCreate = (PFN_cuCtxCreate) loadSym(dll, "cuCtxCreate_v2",
+				"cuCtxCreate");
+		cuCtxDestroy = (PFN_cuCtxDestroy) loadSym(dll, "cuCtxDestroy_v2",
+				"cuCtxDestroy");
+		cuMemAlloc = (PFN_cuMemAlloc) loadSym(dll, "cuMemAlloc_v2",
+				"cuMemAlloc");
+		cuMemFree = (PFN_cuMemFree) loadSym(dll, "cuMemFree_v2",
+				"cuMemFree");
+		cuModuleLoadData = (PFN_cuModuleLoadData) loadSym(dll,
 				"cuModuleLoadData");
-		cuModuleGetFunction = (PFN_cuModuleGetFunction) GetProcAddress(dll,
+		cuModuleGetFunction = (PFN_cuModuleGetFunction) loadSym(dll,
 				"cuModuleGetFunction");
-		cuModuleUnload = (PFN_cuModuleUnload) GetProcAddress(dll,
-				"cuModuleUnload");
-		cuStreamCreate = (PFN_cuStreamCreate) GetProcAddress(dll,
-				"cuStreamCreate_v2");
-		if (!cuStreamCreate)
-			cuStreamCreate = (PFN_cuStreamCreate) GetProcAddress(dll,
-					"cuStreamCreate");
-		cuStreamDestroy = (PFN_cuStreamDestroy) GetProcAddress(dll,
-				"cuStreamDestroy_v2");
-		if (!cuStreamDestroy)
-			cuStreamDestroy = (PFN_cuStreamDestroy) GetProcAddress(dll,
-					"cuStreamDestroy");
-		cuEventCreate = (PFN_cuEventCreate) GetProcAddress(dll, "cuEventCreate");
-		cuEventRecord = (PFN_cuEventRecord) GetProcAddress(dll, "cuEventRecord");
-		cuEventSynchronize = (PFN_cuEventSynchronize) GetProcAddress(dll,
+		cuModuleUnload = (PFN_cuModuleUnload) loadSym(dll, "cuModuleUnload");
+		cuStreamCreate = (PFN_cuStreamCreate) loadSym(dll, "cuStreamCreate_v2",
+				"cuStreamCreate");
+		cuStreamDestroy = (PFN_cuStreamDestroy) loadSym(dll,
+				"cuStreamDestroy_v2", "cuStreamDestroy");
+		cuEventCreate = (PFN_cuEventCreate) loadSym(dll, "cuEventCreate",
+				"cuEventCreate_v2");
+		cuEventRecord = (PFN_cuEventRecord) loadSym(dll, "cuEventRecord");
+		cuEventSynchronize = (PFN_cuEventSynchronize) loadSym(dll,
 				"cuEventSynchronize");
-		cuEventElapsedTime = (PFN_cuEventElapsedTime) GetProcAddress(dll,
-				"cuEventElapsedTime");
-		cuEventDestroy = (PFN_cuEventDestroy) GetProcAddress(dll,
-				"cuEventDestroy_v2");
-		cuMemcpyDtoH = (PFN_cuMemcpyDtoH) GetProcAddress(dll, "cuMemcpyDtoH_v2");
-		cuLaunchKernel = (PFN_cuLaunchKernel) GetProcAddress(dll,
-				"cuLaunchKernel");
-		cuCtxPushCurrent = (PFN_cuCtxPushCurrent) GetProcAddress(dll,
-				"cuCtxPushCurrent_v2");
-		if (!cuCtxPushCurrent)
-			cuCtxPushCurrent = (PFN_cuCtxPushCurrent) GetProcAddress(dll,
-					"cuCtxPushCurrent");
-		cuCtxPopCurrent = (PFN_cuCtxPopCurrent) GetProcAddress(dll,
-				"cuCtxPopCurrent_v2");
-		if (!cuCtxPopCurrent)
-			cuCtxPopCurrent = (PFN_cuCtxPopCurrent) GetProcAddress(dll,
-					"cuCtxPopCurrent");
-		cuGetErrorString = (PFN_cuGetErrorString) GetProcAddress(dll,
-				"cuGetErrorString_v2");
-		if (!cuGetErrorString)
-			cuGetErrorString = (PFN_cuGetErrorString) GetProcAddress(dll,
-					"cuGetErrorString");
+		// _v2 first: recent nvcuda.dll may have dropped the plain export
+		cuEventElapsedTime = (PFN_cuEventElapsedTime) loadSym(dll,
+				"cuEventElapsedTime_v2", "cuEventElapsedTime");
+		cuEventDestroy = (PFN_cuEventDestroy) loadSym(dll,
+				"cuEventDestroy_v2", "cuEventDestroy");
+		cuMemcpyDtoH = (PFN_cuMemcpyDtoH) loadSym(dll, "cuMemcpyDtoH_v2",
+				"cuMemcpyDtoH");
+		cuLaunchKernel = (PFN_cuLaunchKernel) loadSym(dll, "cuLaunchKernel");
+		cuCtxPushCurrent = (PFN_cuCtxPushCurrent) loadSym(dll,
+				"cuCtxPushCurrent_v2", "cuCtxPushCurrent");
+		cuCtxPopCurrent = (PFN_cuCtxPopCurrent) loadSym(dll,
+				"cuCtxPopCurrent_v2", "cuCtxPopCurrent");
+		cuGetErrorString = (PFN_cuGetErrorString) loadSym(dll,
+				"cuGetErrorString_v2", "cuGetErrorString");
 		// diagnostics only, optional: device identity for the log
-		cuDriverGetVersion = (PFN_cuDriverGetVersion) GetProcAddress(dll,
+		cuDriverGetVersion = (PFN_cuDriverGetVersion) loadSym(dll,
 				"cuDriverGetVersion");
-		cuDeviceGetAttribute = (PFN_cuDeviceGetAttribute) GetProcAddress(dll,
+		cuDeviceGetAttribute = (PFN_cuDeviceGetAttribute) loadSym(dll,
 				"cuDeviceGetAttribute");
+		// optional: kernel validation launch
+		cuCtxSynchronize = (PFN_cuCtxSynchronize) loadSym(dll,
+				"cuCtxSynchronize");
 		if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName
 				|| !cuDeviceTotalMem || !cuCtxCreate || !cuCtxDestroy
 				|| !cuMemAlloc || !cuMemFree || !cuModuleLoadData
@@ -323,31 +335,79 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 
-	// JIT compile the embedded PTX and resolve the fill kernel
+	// JIT compile the embedded PTX and resolve the fill kernel. The
+	// ladder runs from the newest PTX ISA down to ISA 3.1: a driver
+	// rejects PTX newer than its own era, and a rung whose target is
+	// newer than the GPU (sm_50 on Kepler) is rejected too - forward
+	// compatible JIT lets the old sm_30 rungs cover every newer GPU.
+	// Every variant must pass a small validation launch before it is
+	// accepted, so a deferred JIT failure cannot slip through as
+	// "loaded"; the rung that loaded is named in the log, and when all
+	// variants fail the log carries every attempt's cu result code.
+	struct PtxVariant {
+		const char *name;
+		const char *ptx;
+	};
+	static const PtxVariant kPtxVariants[] = {
+		{ "compat PTX, sm_50, PTX ISA 6.4", CUDA_FILL_KERNEL_PTX_COMPAT },
+		{ "PTX, sm_75, PTX ISA 6.4", CUDA_FILL_KERNEL_PTX },
+		{ "legacy PTX, sm_30, PTX ISA 4.0", CUDA_FILL_KERNEL_PTX_LEGACY },
+		{ "ancient PTX, sm_30, PTX ISA 3.1", CUDA_FILL_KERNEL_PTX_ANCIENT },
+	};
+	const size_t variantCount =
+			sizeof(kPtxVariants) / sizeof(kPtxVariants[0]);
 	CUmodule module = NULL;
 	CUfunction function = NULL;
-	CUresult r = g_cuda.cuModuleLoadData(&module,
-			CUDA_FILL_KERNEL_PTX_COMPAT);
-	if (r == 0)
-		r = g_cuda.cuModuleGetFunction(&function, module, "membench_fill");
-	if (r != 0 || !function) {
+	int loadedVariant = -1;
+	std::string attempts;
+	for (size_t v = 0; v < variantCount; v++) {
+		CUresult r = g_cuda.cuModuleLoadData(&module, kPtxVariants[v].ptx);
+		if (r == 0)
+			r = g_cuda.cuModuleGetFunction(&function, module, "membench_fill");
+		// validation launch: 4 KiB, one block, every thread in range
+		CUresult lr = 0;
+		if (r == 0 && function && g_cuda.cuCtxSynchronize) {
+			CUdeviceptr testPtr = 0;
+			if (g_cuda.cuMemAlloc(&testPtr, 4096) == 0) {
+				int n = 256; /** 4096 bytes / 16 byte int4 vectors */
+				void *args[2] = { &testPtr, &n };
+				lr = g_cuda.cuLaunchKernel(function, 1, 1, 1, BLOCK_SIZE, 1, 1,
+						0, NULL, args, NULL);
+				if (lr == 0)
+					lr = g_cuda.cuCtxSynchronize();
+				g_cuda.cuMemFree(testPtr);
+			}
+			/** no memory at all: the allocation loop below reports it */
+		}
+		if (r == 0 && function && lr == 0) {
+			loadedVariant = (int) v;
+			break;
+		}
+		if (!attempts.empty())
+			attempts += "; ";
+		CUresult shown = r != 0 ? r : lr;
+		attempts += kPtxVariants[v].name;
+		{
+			std::ostringstream a;
+			a << ": cu " << shown;
+			std::string why = cudaError(shown);
+			if (!why.empty())
+				a << " (" << why << ")";
+			attempts += a.str();
+		}
 		if (module)
 			g_cuda.cuModuleUnload(module);
 		module = NULL;
-		r = g_cuda.cuModuleLoadData(&module, CUDA_FILL_KERNEL_PTX);
-		if (r == 0)
-			r = g_cuda.cuModuleGetFunction(&function, module,
-					"membench_fill");
+		function = NULL;
 	}
-	if (r != 0 || !function) {
-		out << "FAILED (kernel JIT/load, cu result " << r;
-		std::string why = cudaError(r);
-		if (!why.empty())
-			out << " (" << why << ")";
-		out << ")" << std::endl;
+	if (loadedVariant < 0) {
+		out << "FAILED (kernel JIT/load, all " << variantCount
+				<< " PTX variants rejected): " << attempts << std::endl;
 		g_cuda.cuCtxDestroy(ctx);
 		return 1;
 	}
+	out << "kernel: " << kPtxVariants[loadedVariant].name << " loaded"
+			<< std::endl;
 
 	// allocate chunks until the device memory is used up, same formula as
 	// OclEngine::AllocBuffers()

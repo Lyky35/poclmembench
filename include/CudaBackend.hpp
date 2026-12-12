@@ -9,11 +9,13 @@
  * Uses the CUDA driver API which is loaded dynamically from nvcuda.dll at
  * runtime, so the binary has no link time dependency on any CUDA toolkit.
  * The fill kernel is embedded as PTX text (see src/CudaKernelPTX.hpp) and
- * JIT compiled by the driver - the compat variant (sm_50 target, PTX ISA
- * 6.4) loads on every NVIDIA GPU from Maxwell onwards with drivers from
- * the CUDA 9.2 era or newer; unusual cards (e.g. the CMP 170HX on patched
- * data center drivers) are identified in the log by name, compute
- * capability and driver version.
+ * JIT compiled by the driver. Four PTX variants are tried in order, from
+ * ISA 6.4/sm_50 (drivers r418+, CUDA 10.1+, Maxwell+) down to
+ * ISA 3.1/sm_30 (drivers r302+, CUDA 5.0+, Kepler+), so the backend runs
+ * on NVIDIA hardware from 2013 to the present; the rung that loaded is
+ * named in the log, and unusual cards (e.g. the CMP 170HX on patched data
+ * center drivers) are identified by name, compute capability and driver
+ * version.
  */
 namespace cudaBackend {
 
