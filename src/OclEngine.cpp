@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -262,6 +263,12 @@ int OclEngine::RunBench1(const std::string& function, int size,
 	 * it instead of owning a fixed contiguous range, so the load stays
 	 * balanced down to the very last chunk */
 	std::atomic<size_t> nextChunk(0);
+	/** best chunk speed of this run and the slow-chunk diagnostic budget:
+	 * a chunk running at a quarter of the best speed so far gets one
+	 * diagnostic line with the free-memory figures and its wall time,
+	 * three per run at most */
+	std::atomic<double> bestSpeed(0);
+	std::atomic<int> slowLogged(0);
 	std::mutex outMutex;
 	/** MB ranges of the failing chunks, clustered at the end (OpenCL has
 	 * no device address API, the other backends cluster by address) */
@@ -301,6 +308,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * (uint64_t) size);
+			/** wall time of the whole chunk window (fill + readback +
+			 * CRC): the slow-chunk diagnostic separates GPU time from
+			 * host time */
+			const std::chrono::steady_clock::time_point chunkStart =
+					std::chrono::steady_clock::now();
 			ChunkCheck chk;
 			chk.expectedCrc = expectedCrc;
 
@@ -392,6 +404,21 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			}
 
 			double avgMs = tick2 / pow(10, 6) / repeats;
+			const double speedGbs =
+					(chk.err == CL_SUCCESS && avgMs > 0)
+							? mSIZE / avgMs / pow(2, 20) : 0;
+			/** per chunk memory figure for the log line: the free host
+			 * RAM everywhere. An over-allocating run shows up as a
+			 * shrinking free-VRAM column on the backends that can query
+			 * it; the slow tail as a low speed next to plenty of free
+			 * memory (throttle or paged-out buffers, not the budget) */
+			const unsigned long long ramAvail = hostAvailBytes();
+			const double prevBest = bestSpeed.load();
+			if (speedGbs > prevBest)
+				bestSpeed.store(speedGbs);
+			const bool slowDiag = speedGbs > 0 && prevBest > 0
+					&& speedGbs * 4 < prevBest
+					&& slowLogged.fetch_add(1) < 3;
 			// stress mode stays quiet on passing chunks: only failures and
 			// the per pass summary reach the log
 			if (!stress || !chk.ok()) {
@@ -401,8 +428,8 @@ int OclEngine::RunBench1(const std::string& function, int size,
 							<< std::setw(4) << memStart << "-"
 							<< std::setw(4) << (memStart + size) << ")MB";
 				out << " Speed: ";
-				if (chk.err == CL_SUCCESS && avgMs > 0)
-					out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+				if (speedGbs > 0)
+					out << std::fixed << std::setprecision(2) << speedGbs << " GByte/s ";
 				else
 					out << "n/a ";
 				if (chk.readOk)
@@ -413,7 +440,30 @@ int OclEngine::RunBench1(const std::string& function, int size,
 					out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
 				if (chk.readOk && chk.crc != chk.expectedCrc)
 					out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
-				out << (chk.ok() ? "OK" : "FAILED") << std::endl;
+				out << (chk.ok() ? "OK" : "FAILED");
+				out << " [free ram:" << ramAvail / (1024ull * 1024ull)
+						<< " MB]";
+				out << std::endl;
+			}
+
+			/** slow-chunk diagnostic: a chunk at a quarter of the best
+			 * speed gets one line with the memory figures and the split
+			 * between GPU fill time and the whole chunk window */
+			if (slowDiag) {
+				const unsigned long long wallMs =
+						(unsigned long long) std::chrono::duration_cast
+								<std::chrono::milliseconds>(
+										std::chrono::steady_clock::now()
+												- chunkStart).count();
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "SLOW CHUNK " << nr << ": " << std::fixed
+						<< std::setprecision(2) << speedGbs
+						<< " GByte/s, best so far " << prevBest
+						<< " - fill " << avgMs << " ms of " << wallMs
+						<< " ms wall, free ram "
+						<< ramAvail / (1024ull * 1024ull) << " MB, "
+						<< chunksDone.load() + 1 << " chunk(s) done so far"
+						<< std::endl;
 			}
 
 			if (!chk.ok()) {
@@ -435,8 +485,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				 * message described the wrong memory) */
 				result.startMB = (size_t) memStart;
 				result.endMB = (size_t) (memStart + size);
-				result.speedGbs =
-						(chk.err == CL_SUCCESS && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+				result.speedGbs = speedGbs;
 				result.ok = chk.ok();
 				result.crc = chk.crc;
 				result.expectedCrc = chk.expectedCrc;

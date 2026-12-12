@@ -1215,6 +1215,12 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	 * it instead of owning a fixed contiguous range, so the load stays
 	 * balanced down to the very last chunk */
 	std::atomic<size_t> nextChunk(0);
+	/** best chunk speed of this run and the slow-chunk diagnostic budget:
+	 * a chunk running at a quarter of the best speed so far gets one
+	 * diagnostic line with the free-memory figures and its wall time,
+	 * three per run at most */
+	std::atomic<double> bestSpeed(0);
+	std::atomic<int> slowLogged(0);
 	std::mutex outMutex;
 	std::mutex readbackMutex; /** serialises the shared staging readback */
 	std::mutex slabMutex; /** serialises the slab suballocation */
@@ -1269,6 +1275,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * (unsigned long long) chunkMB);
+			/** wall time of the whole chunk window (fill + readback +
+			 * CRC): the slow-chunk diagnostic separates GPU time from
+			 * host time */
+			const std::chrono::steady_clock::time_point chunkStart =
+					std::chrono::steady_clock::now();
 			if (observer) {
 				ChunkResult started;
 				started.index = nr;
@@ -1347,8 +1358,18 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				}
 				const size_t align = req.alignment ? req.alignment : 1;
 				const size_t off = (s.slabUsed + align - 1) / align * align;
-				const size_t slabWant = req.size > slabBytes
-						? req.size : slabBytes;
+				/** four chunks per new slab, but never more than the plan
+				 * still needs: a fixed 4x slab overshot the budget by up
+				 * to three chunks on large chunk sizes (the headroom
+				 * could not cover the overshoot and the driver evicted
+				 * the chunks around instead) */
+				size_t slabWant = slabBytes;
+				const size_t chunksLeft = chunkLimit > allocatedChunks.load()
+						? (size_t) (chunkLimit - allocatedChunks.load()) : 1;
+				if ((unsigned long long) chunksLeft * chunkBytes < slabWant)
+					slabWant = (size_t) (chunksLeft * chunkBytes);
+				if (req.size > slabWant)
+					slabWant = req.size;
 				if (s.slabMem != VK_NULL_HANDLE
 						&& off + req.size <= s.slabSize) {
 					aerr = g_vk.vkBindBufferMemory(s.device, buffer,
@@ -1552,6 +1573,21 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			double avgMs = totalMs / repeats;
 			bool ok = timingOk && readOk && artifacts == 0
 					&& crc == expectedCrc;
+			const double speedGbs =
+					(timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+			/** per chunk memory figure for the log line: the free host
+			 * RAM (Vulkan has no free-VRAM query, the heap budget line at
+			 * the start of the run carries the VRAM side). An
+			 * over-allocating run shows up as a shrinking free-RAM
+			 * column; the slow tail as a low speed next to plenty of
+			 * free memory */
+			const unsigned long long ramAvail = hostAvailBytes();
+			const double prevBest = bestSpeed.load();
+			if (speedGbs > prevBest)
+				bestSpeed.store(speedGbs);
+			const bool slowDiag = speedGbs > 0 && prevBest > 0
+					&& speedGbs * 4 < prevBest
+					&& slowLogged.fetch_add(1) < 3;
 
 			if (timingDiverged && !timingWarned.exchange(true)) {
 				std::lock_guard<std::mutex> lk(outMutex);
@@ -1570,9 +1606,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 						<< memStart << "-" << std::setw(4)
 						<< (memStart + chunkMB) << ")MB";
 				out << " Speed: ";
-				if (timingOk && avgMs > 0)
-					out << std::fixed << std::setprecision(2)
-							<< mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+				if (speedGbs > 0)
+					out << std::fixed << std::setprecision(2) << speedGbs
+							<< " GByte/s ";
 				else
 					out << "n/a ";
 				if (timingOk && timingDiverged && hostMsTotal > 0)
@@ -1596,7 +1632,30 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				if (readOk && crc != expectedCrc)
 					out << "crc_mismatch(expected:" << toHex(expectedCrc)
 							<< ") ";
-				out << (ok ? "OK" : "FAILED") << std::endl;
+				out << (ok ? "OK" : "FAILED");
+				out << " [free ram:" << ramAvail / (1024ull * 1024ull)
+						<< " MB]";
+				out << std::endl;
+			}
+
+			/** slow-chunk diagnostic: a chunk at a quarter of the best
+			 * speed gets one line with the memory figures and the split
+			 * between GPU fill time and the whole chunk window */
+			if (slowDiag) {
+				const unsigned long long wallMs =
+						(unsigned long long) std::chrono::duration_cast
+								<std::chrono::milliseconds>(
+										std::chrono::steady_clock::now()
+												- chunkStart).count();
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "SLOW CHUNK " << nr << ": " << std::fixed
+						<< std::setprecision(2) << speedGbs
+						<< " GByte/s, best so far " << prevBest
+						<< " - fill " << avgMs << " ms of " << wallMs
+						<< " ms wall, free ram "
+						<< ramAvail / (1024ull * 1024ull) << " MB, "
+						<< chunksDone.load() + 1 << " chunk(s) done so far"
+						<< std::endl;
 			}
 
 			if (!ok) {
@@ -1622,8 +1681,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				done.index = nr;
 				done.startMB = memStart;
 				done.endMB = memStart + chunkMB;
-				done.speedGbs = (timingOk && avgMs > 0)
-						? mSIZE / avgMs / pow(2, 20) : 0;
+				done.speedGbs = speedGbs;
 				done.ok = ok;
 				done.crc = crc;
 				done.expectedCrc = expectedCrc;

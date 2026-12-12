@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 #include <windows.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -731,6 +732,12 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	 * it instead of owning a fixed contiguous range, so the load stays
 	 * balanced down to the very last chunk */
 	std::atomic<size_t> nextChunk(0);
+	/** best chunk speed of this run and the slow-chunk diagnostic budget:
+	 * a chunk running at a quarter of the best speed so far gets one
+	 * diagnostic line with the free-memory figures and its wall time,
+	 * three per run at most */
+	std::atomic<double> bestSpeed(0);
+	std::atomic<int> slowLogged(0);
 	std::mutex outMutex;
 	/** address ranges of the failing chunks, clustered at the end */
 	std::vector<failcluster::Range> failRanges;
@@ -759,6 +766,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * chunkMB);
+			/** wall time of the whole chunk window (fill + readback +
+			 * CRC): the slow-chunk diagnostic separates GPU time from
+			 * host time */
+			const std::chrono::steady_clock::time_point chunkStart =
+					std::chrono::steady_clock::now();
 			CUdeviceptr dptr = buffers[b];
 
 			if (observer) {
@@ -849,6 +861,27 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			double avgMs = totalMs / repeats;
 			bool ok = timingOk && readOk && artifacts == 0
 					&& crc == expectedCrc;
+			const double speedGbs =
+					(timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+			/** per chunk memory figures for the log line: the free host
+			 * RAM everywhere and the free VRAM (cuMemGetInfo, the worker
+			 * context is current). An over-allocating run shows up as a
+			 * shrinking free-VRAM column; the slow tail as a low speed
+			 * next to plenty of free memory */
+			const unsigned long long ramAvail = hostAvailBytes();
+			unsigned long long vramFree = 0;
+			bool haveVram = false;
+			if (g_cuda.cuMemGetInfo) {
+				size_t fr = 0, tot = 0;
+				haveVram = g_cuda.cuMemGetInfo(&fr, &tot) == 0 && tot > 0;
+				vramFree = fr;
+			}
+			const double prevBest = bestSpeed.load();
+			if (speedGbs > prevBest)
+				bestSpeed.store(speedGbs);
+			const bool slowDiag = speedGbs > 0 && prevBest > 0
+					&& speedGbs * 4 < prevBest
+					&& slowLogged.fetch_add(1) < 3;
 
 			// stress mode stays quiet on passing chunks: only failures and
 			// the per pass summary reach the log
@@ -858,9 +891,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 						<< memStart << "-" << (memStart + chunkMB)
 						<< ")MB";
 				out << " Speed: ";
-				if (timingOk && avgMs > 0)
-					out << std::fixed << std::setprecision(2) << mSIZE / avgMs
-							/ pow(2, 20) << " GByte/s ";
+				if (speedGbs > 0)
+					out << std::fixed << std::setprecision(2) << speedGbs
+							<< " GByte/s ";
 				else
 					out << "n/a ";
 				out << "crc:" << toHex(crc) << " ";
@@ -881,7 +914,36 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				if (readOk && crc != expectedCrc)
 					out << "crc_mismatch(expected:" << toHex(expectedCrc)
 							<< ") ";
-				out << (ok ? "OK" : "FAILED") << std::endl;
+				out << (ok ? "OK" : "FAILED");
+				out << " [free";
+				if (haveVram)
+					out << " vram:" << vramFree / (1024ull * 1024ull)
+							<< " MB";
+				out << " ram:" << ramAvail / (1024ull * 1024ull) << " MB]";
+				out << std::endl;
+			}
+
+			/** slow-chunk diagnostic: a chunk at a quarter of the best
+			 * speed gets one line with the memory figures and the split
+			 * between GPU fill time and the whole chunk window */
+			if (slowDiag) {
+				const unsigned long long wallMs =
+						(unsigned long long) std::chrono::duration_cast
+								<std::chrono::milliseconds>(
+										std::chrono::steady_clock::now()
+												- chunkStart).count();
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "SLOW CHUNK " << nr << ": " << std::fixed
+						<< std::setprecision(2) << speedGbs
+						<< " GByte/s, best so far " << prevBest
+						<< " - fill " << avgMs << " ms of " << wallMs
+						<< " ms wall, free";
+				if (haveVram)
+					out << " vram:" << vramFree / (1024ull * 1024ull)
+							<< " MB";
+				out << " ram:" << ramAvail / (1024ull * 1024ull) << " MB, "
+						<< chunksDone.load() + 1 << " chunk(s) done so far"
+						<< std::endl;
 			}
 
 			if (!ok) {
@@ -898,8 +960,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				done.index = nr;
 				done.startMB = memStart;
 				done.endMB = memStart + chunkMB;
-				done.speedGbs = (timingOk && avgMs > 0)
-						? mSIZE / avgMs / pow(2, 20) : 0;
+				done.speedGbs = speedGbs;
 				done.ok = ok;
 				done.crc = crc;
 				done.expectedCrc = expectedCrc;

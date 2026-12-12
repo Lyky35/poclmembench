@@ -1052,6 +1052,39 @@ static DWORD WINAPI benchThread(LPVOID param) {
 		std::ostream os(&buf);
 		try {
 			int result = 1;
+			/** host RAM guard: every worker holds one chunk-sized
+			 * readback buffer and the run keeps a chunk-sized reference
+			 * on the host, so with huge chunks many workers can commit
+			 * more RAM than the machine has and the system starts paging
+			 * - cap the workers so the run stays in physical memory */
+			{
+				unsigned long long avail = hostAvailBytes();
+				unsigned long long chunkBytes =
+						(unsigned long long) job->chunkMB
+								* 1024ull * 1024ull;
+				if (avail > 0 && chunkBytes > 0 && job->parallel > 1) {
+					unsigned long long guard = avail / 4;
+					if (guard < (512ull << 20))
+						guard = 512ull << 20;
+					unsigned long long forReadback =
+							avail > guard + chunkBytes
+									? avail - guard - chunkBytes : 0;
+					size_t maxByRam = forReadback / chunkBytes;
+					if (maxByRam < 1)
+						maxByRam = 1;
+					if (job->parallel > (int) maxByRam) {
+						os << "WARNING: " << job->parallel
+								<< " simultaneous chunks x "
+								<< job->chunkMB
+								<< " MB readback buffers plus the reference"
+								   " would exceed the available RAM ("
+								<< avail / (1024ull * 1024ull)
+								<< " MB free); capping to " << maxByRam
+								<< " worker(s)" << std::endl;
+						job->parallel = (int) maxByRam;
+					}
+				}
+			}
 			if (job->backend == BACKEND_CUDA) {
 				// the platform dropdown picked the CUDA device directly
 				int idx = job->backendDevice >= 0 ? job->backendDevice
