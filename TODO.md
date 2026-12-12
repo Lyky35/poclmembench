@@ -220,8 +220,31 @@ Working list, top to bottom. Commit + push after each completed step.
       plus the run a chunk-sized reference; with huge chunks many
       workers could commit more RAM than the machine has. The GUI caps
       the worker count to what fits in physical memory, with a warning.
-- [~] Uneven chunks: user permitted uneven chunk sizes where needed
-      ("if they need to be uneven chunks let them be uneven"); whole-
-      chunk planning is correct on every chunk size already (the budget
-      remainder stays unused, at most chunkBytes-1). Intent clarified
-      with the user before building partial final chunks.
+- [x] Uneven chunks: implemented as the partial last chunk in round 7
+      (below). User confirmed the design before building.
+
+## Round 7: partial last chunks on every backend
+
+- [x] Partial last chunk: when the fill budget does not divide evenly
+      into the selected chunk size, the remainder (at most one chunk
+      size) becomes a smaller uneven final chunk instead of staying
+      unused. All four backends (OpenCL, CUDA, ROCm, Vulkan) plan and
+      allocate it; fill dispatch, readback, CRC (verified against the
+      CRC of the matching prefix of the fill pattern), artifact scan,
+      speed, per-chunk log lines, observer results and fail clustering
+      all use the per-chunk size. "It needs to be correct on all chunk
+      sizes": the math is 64 bit everywhere and the plan is exact.
+- [x] Shared plan formula: vramPlanChunks() in VramPolicy.hpp is now
+      the single source for the chunk plan; every backend and the GUI
+      chunk map plan with it, so the map shows exactly what the run
+      allocates. A budget below one chunk plans nothing and fails with
+      a clear "chunk does not fit" line (Vulkan had no such guard).
+- [x] GUI chunk map: the uneven last block draws at its share of the
+      cell width; the hit test follows the drawn width, so clicks
+      beside the sliver land in the gap, not in the block.
+- [x] vram_plan_test: pins the plan math (int4 alignment, 1 MB
+      threshold, too-small-budget refusal, the Win64 4096 MB chunk
+      case that overflowed in round 3); ctest 4/4.
+- [ ] Round-6 tail root cause: still needs the user's log from a slow
+      3+-core run (chunk lines + SLOW CHUNK lines) to pin the 8/9 GB/s
+      tail as over-allocation, paging or throttle.
