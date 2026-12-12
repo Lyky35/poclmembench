@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <richedit.h>
 #include <atomic>
 #include <ctime>
 #include <fstream>
@@ -46,8 +47,13 @@ static const int WINDOW_H = 580;
 #define ID_LOG_EDIT       109
 #define ID_STATUS         110
 #define ID_RADIO_VULKAN   111
-#define ID_LAZY_CHECK    112
-#define ID_LAZY_WARN    113
+#define ID_SIMUL_CHECK    112 /** "Simultaneous chunks" checkbox */
+#define ID_SIMUL_WARN     113 /** red warning, shown when X > 4 cores */
+#define ID_CUDA_COMBO     114 /** PTX era selector, shown for CUDA */
+#define ID_ROCM_COMBO     115 /** ROCm agent selector, shown for ROCm */
+#define ID_STRESS_BUTTON  116
+#define ID_LOGFILE_CHECK  117 /** "Log to file", unchecked by default */
+#define ID_SIMUL_CORES    118 /** core count dropdown, enabled by the checkbox */
 
 // custom window messages
 #define WM_APP_PLATFORMS (WM_APP + 1) /** enumeratePlatforms() finished */
@@ -58,16 +64,17 @@ static const int WINDOW_H = 580;
 #define WM_APP_BACKENDS   (WM_APP + 6) /** backend probe done, wParam bit0 = CUDA, bit1 = ROCm, bit2 = Vulkan available */
 #define WM_APP_BACKENDNOTE (WM_APP + 7) /** backend probe note, LPARAM = new std::string* */
 
-// VRAM chunk grid geometry (client coordinates)
+// VRAM chunk grid geometry (client coordinates). The grid spans from below
+// the control rows to the top of the log window (or the "log to file" row
+// when the log is hidden) and stretches with the client width, so the block
+// map scales with the window size.
 #define GRID_X    12
-#define GRID_Y    96
-#define GRID_W    740
-#define GRID_H    250
+#define GRID_TOP  122 /** below the warning row (y 102..118) */
 #define LEGEND_H  22
+#define GRID_MARGIN 6 /** gap between grid and log / file checkbox row */
 
 // console log window: top edge fixed below the grid, anchored to the bottom
 // edge above the status bar so it stretches with the client area
-#define LOG_TOP_Y   366
 #define LOG_MIN_H   60
 /** smallest client area the layout supports (grid + log + status bar) */
 #define CLIENT_MIN_W 764
@@ -79,10 +86,18 @@ static const int WINDOW_H = 580;
 #define COLOR_CHUNK_OK      RGB( 60, 175,  75) /** green when verified OK */
 #define COLOR_CHUNK_FAILED  RGB(215,  60,  50) /** red on crc/error/artifact failure */
 
-/** chunk size choices offered in the dropdown, in MB */
-static const int CHUNK_SIZES[] = { 16, 32, 64, 128, 256, 512 };
+/** chunk size choices when the device memory is unknown, in MB; with a
+ * known device the list runs 16 MB upwards in *2 steps up to half the VRAM */
+static const int CHUNK_SIZES_FALLBACK[] = { 16, 32, 64, 128, 256, 512 };
 static const int CHUNK_SIZE_DEFAULT = 128;
 static const int BENCH_REPEATS = 100;
+
+/** PTX era choices of the CUDA version selector, mapped onto the PTX
+ * ladder rungs of CudaBackend (0 = try everything, newest first) */
+static const int CUDA_PTX_AUTO = 0;
+static const int CUDA_PTX_101 = 1; /** CUDA 10.1+, PTX ISA 6.4, rungs 1-2 */
+static const int CUDA_PTX_60 = 2; /** CUDA 6.0-10.0, PTX ISA 4.0, rung 3 */
+static const int CUDA_PTX_50 = 3; /** CUDA 5.0-5.5, PTX ISA 3.1, rung 4 */
 
 // ------------------------------------------------------------------- state
 static HWND g_main = NULL;
@@ -94,15 +109,28 @@ static HWND g_radioRocm = NULL;
 static HWND g_radioVulkan = NULL;
 static HWND g_chunkCombo = NULL;
 static HWND g_runButton = NULL;
+static HWND g_stressButton = NULL;
 static HWND g_logButton = NULL;
-static HWND g_lazyCheck = NULL;
-static HWND g_lazyWarning = NULL;
+static HWND g_simulCheck = NULL;
+static HWND g_simulCores = NULL;
+static HWND g_simulWarning = NULL;
+static HWND g_cudaCombo = NULL;
+static HWND g_cudaLabel = NULL;
+static HWND g_rocmCombo = NULL;
+static HWND g_rocmLabel = NULL;
+static HWND g_logFileCheck = NULL;
 static HFONT g_warnFont = NULL;
 static HWND g_logEdit = NULL;
 static HWND g_status = NULL;
 static HFONT g_logFont = NULL;
+/** the log window is a RichEdit when a rich edit class loaded (allows the
+ * bold green/red completion lines); a plain EDIT is the fallback */
+static bool g_richEdit = false;
+/** rich edit window class found at startup, NULL for the EDIT fallback */
+static const char *g_richClass = NULL;
 
 static std::vector<PlatformEntry> g_platforms; /** cached enumeration result */
+static std::vector<BackendDeviceInfo> g_rocmDevices; /** ROCm agents for the selector */
 static bool g_running = false;
 /** set by the Stop button; the bench thread sees it through the chunk
  * observer, which then returns false to stop the backend */
@@ -126,6 +154,10 @@ struct GridLayout {
 	int rows; /** number of rows */
 };
 static GridLayout g_layout = { 0, 0, 0, 0 };
+/** client-area rectangle of the chunk grid, recomputed on every resize and
+ * whenever the log window is shown or hidden, so the block map scales with
+ * the window */
+static RECT g_gridRect = { 0, 0, 0, 0 };
 
 static HFONT g_uiFont = NULL;
 static HBRUSH g_chunkBrushes[4] = { NULL, NULL, NULL, NULL };
@@ -168,10 +200,20 @@ static void logFileLine(const std::string &line) {
 }
 
 /** puts one line into the log window only; the file mirror happens in
- * appendLog()/LogStreamBuf, never twice for the same line */
+ * appendLog()/LogStreamBuf, never twice for the same line. The log window
+ * is a RichEdit when available: the character format is reset to the
+ * default before every plain line, so styled completion lines never leak
+ * their format into the following text */
 static void appendLogGui(const std::string &line) {
 	if (!g_logEdit)
 		return;
+	if (g_richEdit) {
+		CHARFORMAT2A cf;
+		memset(&cf, 0, sizeof(cf));
+		cf.cbSize = sizeof(cf);
+		SendMessageA(g_logEdit, EM_SETCHARFORMAT, SCF_SELECTION,
+				(LPARAM) &cf);
+	}
 	// the edit control needs CRLF to start a new line for every chunk
 	std::string text = line;
 	text += "\r\n";
@@ -179,6 +221,34 @@ static void appendLogGui(const std::string &line) {
 	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
 	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
 	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+}
+
+/** appends one line styled bold + colored (RichEdit only; a plain EDIT
+ * fallback just gets the unstyled line) */
+static void appendLogStyled(const std::string &line, bool bold,
+		COLORREF color) {
+	if (!g_richEdit) {
+		appendLogGui(line);
+		return;
+	}
+	CHARFORMAT2A cf;
+	memset(&cf, 0, sizeof(cf));
+	cf.cbSize = sizeof(cf);
+	cf.dwMask = CFM_BOLD | CFM_COLOR;
+	if (bold)
+		cf.dwEffects |= CFE_BOLD;
+	cf.crTextColor = color;
+	SendMessageA(g_logEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM) &cf);
+	int len = GetWindowTextLengthA(g_logEdit);
+	SendMessageA(g_logEdit, EM_SETSEL, (WPARAM) len, (LPARAM) len);
+	std::string text = line;
+	text += "\r\n";
+	SendMessageA(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM) text.c_str());
+	SendMessageA(g_logEdit, EM_SCROLLCARET, 0, 0);
+	// reset to the default format for the lines that follow
+	memset(&cf, 0, sizeof(cf));
+	cf.cbSize = sizeof(cf);
+	SendMessageA(g_logEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM) &cf);
 }
 
 static void appendLog(const std::string &line) {
@@ -191,28 +261,82 @@ static void setStatus(const char *text) {
 		SendMessageA(g_status, SB_SETTEXTA, 0, (LPARAM) text);
 }
 
-/** the log window is anchored to the bottom and stretches with the client */
-static void layoutLog(HWND hwnd) {
-	if (!g_logEdit || !g_logVisible)
-		return;
+/** find a rich edit control class so the log can carry bold colored
+ * completion lines: msftedit (RichEdit 4.1) first, then riched20, riched32 */
+static void computeLayout(size_t n); /** forward, defined in the chunk grid section */
+
+static void initRichEdit() {
+	static const char *dlls[] = { "msftedit.dll", "riched20.dll", "riched32.dll" };
+	static const char *classes[] = { "RICHEDIT50W", "RICHEDIT20A",
+			"RICHEDIT20W", "RICHEDIT" };
+	for (size_t d = 0; d < sizeof(dlls) / sizeof(dlls[0]) && !g_richClass;
+			d++) {
+		HMODULE mod = LoadLibraryA(dlls[d]);
+		if (!mod)
+			continue;
+		for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0])
+				&& !g_richClass; c++) {
+			WNDCLASSA wc;
+			if (GetClassInfoA(mod, classes[c], &wc))
+				g_richClass = classes[c];
+		}
+	}
+	g_richEdit = (g_richClass != NULL);
+}
+
+/** reposition everything below the control rows: the chunk grid stretches
+ * from GRID_TOP down to the log window (or to the "log to file" row when the
+ * log is hidden), the log itself sits between grid and the file row, the
+ * file row above the status bar. Called on every resize and on log
+ * show/hide, so the grid scales with the window. */
+static void layoutBottom(HWND hwnd) {
 	RECT rc;
 	GetClientRect(hwnd, &rc);
 	const int statusH = 24;
-	/** the lazy chunking checkbox row above the status bar */
-	int h = rc.bottom - LOG_TOP_Y - statusH - 30;
-	if (h < LOG_MIN_H)
-		h = LOG_MIN_H;
-	int w = rc.right - 24;
-	if (w < 100)
-		w = 100;
-	MoveWindow(g_logEdit, 12, LOG_TOP_Y, w, h, TRUE);
+	const int fileRowH = 26;
+	int fileRowY = rc.bottom - statusH - fileRowH;
+	if (g_logFileCheck)
+		MoveWindow(g_logFileCheck, GRID_X, fileRowY + 3, 160, 20, TRUE);
+
+	int availH = fileRowY - GRID_MARGIN - GRID_TOP;
+	if (availH < 40)
+		availH = 40;
+	int gridH = availH;
+	if (g_logVisible && g_logEdit) {
+		// the log gets a bit under half of the space, never less than
+		// LOG_MIN_H; the grid keeps whatever is left (min 40 px)
+		int logH = availH * 2 / 5;
+		if (logH < LOG_MIN_H)
+			logH = LOG_MIN_H;
+		gridH = availH - GRID_MARGIN - logH;
+		if (gridH < 40) {
+			gridH = 40;
+			logH = availH - GRID_MARGIN - gridH;
+			if (logH < LOG_MIN_H)
+				logH = LOG_MIN_H;
+		}
+		int logTop = GRID_TOP + gridH + GRID_MARGIN;
+		int w = rc.right - 24;
+		if (w < 100)
+			w = 100;
+		MoveWindow(g_logEdit, GRID_X, logTop, w, logH, TRUE);
+	}
+	int gridW = rc.right - 12 - GRID_X;
+	if (gridW < 100)
+		gridW = 100;
+	g_gridRect.left = GRID_X;
+	g_gridRect.top = GRID_TOP;
+	g_gridRect.right = GRID_X + gridW;
+	g_gridRect.bottom = GRID_TOP + gridH;
+	computeLayout(g_chunkStates.size());
+	InvalidateRect(hwnd, &g_gridRect, FALSE);
 }
 
 static void setLogVisible(bool visible) {
 	g_logVisible = visible;
 	ShowWindow(g_logEdit, visible ? SW_SHOWNORMAL : SW_HIDE);
 	SetWindowTextA(g_logButton, visible ? "Log  \x96  hide" : "Log  \x96  show");
-	layoutLog(g_main);
+	layoutBottom(g_main);
 }
 
 static BackendKind selectedBackend() {
@@ -234,6 +358,40 @@ static const char *backendName(BackendKind b) {
 	}
 }
 
+/** show the PTX era selector for CUDA and the agent selector for ROCm,
+ * hide both for the other backends */
+static void updateBackendSelectors() {
+	BackendKind b = selectedBackend();
+	ShowWindow(g_cudaLabel, b == BACKEND_CUDA ? SW_SHOWNORMAL : SW_HIDE);
+	ShowWindow(g_cudaCombo, b == BACKEND_CUDA ? SW_SHOWNORMAL : SW_HIDE);
+	ShowWindow(g_rocmLabel, b == BACKEND_ROCM ? SW_SHOWNORMAL : SW_HIDE);
+	ShowWindow(g_rocmCombo, b == BACKEND_ROCM ? SW_SHOWNORMAL : SW_HIDE);
+}
+
+/** the red >4 cores warning is only shown while simultaneous chunks are
+ * on and more than 4 cores are selected */
+static void updateSimulWarning() {
+	bool show = SendMessageA(g_simulCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+	if (show) {
+		int sel = (int) SendMessageA(g_simulCores, CB_GETCURSEL, 0, 0);
+		int cores = (int) SendMessageA(g_simulCores, CB_GETITEMDATA,
+				(WPARAM) sel, 0);
+		show = cores > 4;
+	}
+	ShowWindow(g_simulWarning, show ? SW_SHOWNORMAL : SW_HIDE);
+}
+
+/** number of simultaneous chunk workers: 1 when the checkbox is off,
+ * otherwise the selected core count from the dropdown */
+static int currentParallel() {
+	if (SendMessageA(g_simulCheck, BM_GETCHECK, 0, 0) != BST_CHECKED)
+		return 1;
+	int sel = (int) SendMessageA(g_simulCores, CB_GETCURSEL, 0, 0);
+	int cores = (int) SendMessageA(g_simulCores, CB_GETITEMDATA,
+			(WPARAM) sel, 0);
+	return cores > 0 ? cores : 1;
+}
+
 // ------------------------------------------------------------- chunk grid
 
 static void hideChunkPopup(); /** forward, defined in the popup section */
@@ -246,11 +404,13 @@ static int currentChunkMB() {
 }
 
 /**
- * Pick a block size so that n blocks fit into the grid area, defrag style.
- * Bigger chunks -> fewer, bigger blocks; smaller chunks -> more, smaller ones.
+ * Pick a block size so that n blocks fit into the current grid rect, defrag
+ * style. Bigger chunks -> fewer, bigger blocks; smaller chunks -> more,
+ * smaller ones. The grid rect comes from layoutBottom(), so the block map
+ * scales with the window size.
  */
 static void computeLayout(size_t n) {
-	static const int cellSizes[] = { 18, 14, 10, 7, 5, 3, 2 };
+	static const int cellSizes[] = { 24, 18, 14, 10, 7, 5, 3, 2 };
 	const size_t nSizes = sizeof(cellSizes) / sizeof(cellSizes[0]);
 	g_layout.cell = 0;
 	g_layout.gap = 0;
@@ -258,11 +418,16 @@ static void computeLayout(size_t n) {
 	g_layout.rows = 0;
 	if (n == 0)
 		return;
-	int availH = GRID_H - LEGEND_H;
+	int availW = g_gridRect.right - g_gridRect.left;
+	int availH = g_gridRect.bottom - g_gridRect.top - LEGEND_H;
+	if (availW < 10)
+		availW = 10;
+	if (availH < 10)
+		availH = 10;
 	for (size_t i = 0; i < nSizes; i++) {
 		int cell = cellSizes[i];
 		int gap = (cell >= 10) ? 3 : 2;
-		int cols = (GRID_W + gap) / (cell + gap);
+		int cols = (availW + gap) / (cell + gap);
 		int rows = (int) ((n + cols - 1) / cols);
 		if (rows * (cell + gap) - gap <= availH) {
 			g_layout.cell = cell;
@@ -275,7 +440,7 @@ static void computeLayout(size_t n) {
 	// fallback: smallest blocks, grid may need more room than available
 	int cell = cellSizes[nSizes - 1];
 	int gap = 2;
-	int cols = (GRID_W + gap) / (cell + gap);
+	int cols = (availW + gap) / (cell + gap);
 	g_layout.cell = cell;
 	g_layout.gap = gap;
 	g_layout.cols = cols;
@@ -286,12 +451,82 @@ static void computeLayout(size_t n) {
 static void redrawGrid() {
 	if (!g_main)
 		return;
-	RECT rc = { GRID_X - 2, GRID_Y - 2, GRID_X + GRID_W + 2, GRID_Y + GRID_H + 2 };
-	InvalidateRect(g_main, &rc, FALSE);
+	InvalidateRect(g_main, &g_gridRect, FALSE);
 }
 
 /** devices of one backend, empty when the backend is not present */
 static std::vector<BackendDeviceInfo> backendDevices(BackendKind kind);
+
+/** global memory in bytes of the device the current selection points at,
+ * 0 when nothing usable is selected. With the ROCm agent selector the
+ * selected agent counts, otherwise the OpenCL dropdown decides, with a
+ * fallback to the first device of the selected backend. */
+static unsigned long long selectedDeviceMem() {
+	unsigned long long deviceMem = 0;
+	BackendKind backend = selectedBackend();
+	if (backend == BACKEND_ROCM) {
+		int rs = (int) SendMessageA(g_rocmCombo, CB_GETCURSEL, 0, 0);
+		if (rs >= 0 && rs < (int) g_rocmDevices.size())
+			return g_rocmDevices[rs].globalMem;
+	}
+	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
+	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
+	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
+		const PlatformEntry &pe = g_platforms[p];
+		if (d < (int) pe.devices.size())
+			deviceMem = pe.devices[d].globalMem;
+	}
+	if (deviceMem == 0 && backend != BACKEND_OPENCL) {
+		// no OpenCL device selected: fall back to the first device of the
+		// selected backend, CUDA/ROCm/Vulkan work without an OpenCL entry
+		std::vector<BackendDeviceInfo> list = backendDevices(backend);
+		if (!list.empty())
+			deviceMem = list[0].globalMem;
+	}
+	return deviceMem;
+}
+
+/** rebuild the chunk size dropdown: 16 MB upwards in *2 steps, the largest
+ * entry reaching half of the selected device's VRAM; unknown device memory
+ * falls back to a fixed list. The previous selection is kept when its size
+ * is still offered, otherwise the entry closest to the default is picked. */
+static void rebuildChunkCombo() {
+	int keepMB = currentChunkMB();
+	SendMessageA(g_chunkCombo, CB_RESETCONTENT, 0, 0);
+	unsigned long long mem = selectedDeviceMem();
+	std::vector<int> sizes;
+	if (mem > 0) {
+		unsigned long long maxMB = mem / 2 / (1024ull * 1024ull);
+		for (int mb = 16; mb <= 65536 && (unsigned long long) mb <= maxMB;
+				mb *= 2)
+			sizes.push_back(mb);
+	}
+	if (sizes.empty())
+		for (size_t i = 0; i <
+				sizeof(CHUNK_SIZES_FALLBACK) / sizeof(CHUNK_SIZES_FALLBACK[0]);
+				i++)
+			sizes.push_back(CHUNK_SIZES_FALLBACK[i]);
+	int sel = -1;
+	for (size_t i = 0; i < sizes.size(); i++) {
+		int idx = (int) SendMessageA(g_chunkCombo, CB_ADDSTRING, 0,
+				(LPARAM) (std::to_string(sizes[i]) + " MB").c_str());
+		SendMessageA(g_chunkCombo, CB_SETITEMDATA, idx, sizes[i]);
+		if (sizes[i] == keepMB)
+			sel = idx;
+	}
+	if (sel < 0) {
+		// closest entry to the default chunk size
+		int best = 0;
+		for (size_t i = 1; i < sizes.size(); i++) {
+			int dBest = abs(sizes[best] - CHUNK_SIZE_DEFAULT);
+			int dI = abs(sizes[i] - CHUNK_SIZE_DEFAULT);
+			if (dI < dBest)
+				best = (int) i;
+		}
+		sel = best;
+	}
+	SendMessageA(g_chunkCombo, CB_SETCURSEL, sel, 0);
+}
 
 /**
  * (Re)build the chunk map for the selected device and chunk size:
@@ -299,24 +534,9 @@ static std::vector<BackendDeviceInfo> backendDevices(BackendKind kind);
  */
 static void rebuildGrid() {
 	hideChunkPopup();
+	rebuildChunkCombo();
 	size_t n = 0;
-	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
-	int d = (int) SendMessageA(g_deviceCombo, CB_GETCURSEL, 0, 0);
-	unsigned long long deviceMem = 0;
-	if (p != CB_ERR && d != CB_ERR && p < (int) g_platforms.size()) {
-		const PlatformEntry &pe = g_platforms[p];
-		if (d < (int) pe.devices.size())
-			deviceMem = pe.devices[d].globalMem;
-	} else {
-		// no OpenCL device selected: fall back to the first device of the
-		// selected backend, CUDA/ROCm/Vulkan work without an OpenCL entry
-		BackendKind backend = selectedBackend();
-		if (backend != BACKEND_OPENCL) {
-			std::vector<BackendDeviceInfo> list = backendDevices(backend);
-			if (!list.empty())
-				deviceMem = list[0].globalMem;
-		}
-	}
+	unsigned long long deviceMem = selectedDeviceMem();
 	if (deviceMem > 0) {
 		unsigned long mSIZE =
 				(unsigned long) currentChunkMB() * (1024ul * 1024ul);
@@ -350,14 +570,16 @@ static void drawLegend(HDC hdc, int y) {
 	SelectObject(hdc, oldFont);
 }
 
-/** paint all chunk blocks plus the legend into hdc (absolute grid coords) */
-static void drawGrid(HDC hdc, int dx, int dy) {
+/** paint all chunk blocks plus the legend into hdc (client coords) */
+static void drawGrid(HDC hdc) {
+	const int left = g_gridRect.left;
+	const int top = g_gridRect.top;
+	const int bottom = g_gridRect.bottom;
 	if (g_chunkStates.empty()) {
 		HGDIOBJ oldFont = SelectObject(hdc, g_uiFont);
 		SetBkMode(hdc, TRANSPARENT);
 		SetTextColor(hdc, RGB(110, 110, 110));
-		RECT tr = { GRID_X + dx, GRID_Y + dy, GRID_X + GRID_W + dx,
-				GRID_Y + GRID_H + dy };
+		RECT tr = { left, top, g_gridRect.right, bottom };
 		DrawTextA(hdc, "No chunk map yet - pick a device and run a test", -1,
 				&tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 		SelectObject(hdc, oldFont);
@@ -368,8 +590,8 @@ static void drawGrid(HDC hdc, int dx, int dy) {
 	for (size_t i = 0; i < g_chunkStates.size(); i++) {
 		int row = (int) (i / g_layout.cols);
 		int col = (int) (i % g_layout.cols);
-		int x = GRID_X + col * (g_layout.cell + g_layout.gap) + dx;
-		int y = GRID_Y + row * (g_layout.cell + g_layout.gap) + dy;
+		int x = left + col * (g_layout.cell + g_layout.gap);
+		int y = top + row * (g_layout.cell + g_layout.gap);
 		HGDIOBJ oldBrush = SelectObject(hdc, g_chunkBrushes[g_chunkStates[i]]);
 		HGDIOBJ oldPen = SelectObject(hdc, pen);
 		RoundRect(hdc, x, y, x + g_layout.cell, y + g_layout.cell, 3, 3);
@@ -377,8 +599,8 @@ static void drawGrid(HDC hdc, int dx, int dy) {
 		SelectObject(hdc, oldPen);
 	}
 	// legend under the blocks when there is room
-	int legendY = GRID_Y + g_layout.rows * (g_layout.cell + g_layout.gap) + 4;
-	if (legendY + 14 <= GRID_Y + GRID_H)
+	int legendY = top + g_layout.rows * (g_layout.cell + g_layout.gap) + 4;
+	if (legendY + 14 <= bottom)
 		drawLegend(hdc, legendY);
 }
 
@@ -564,8 +786,16 @@ struct BenchJob {
 	BackendKind backend;
 	int chunkMB;
 	int repeats;
-	/** 1 = lazy chunking (sequential), >1 = one worker per chunk */
+	/** 1 = sequential chunks, >1 = one worker per chunk */
 	int parallel;
+	/** CUDA PTX era selection: 0 = auto (full ladder, newest first),
+	 * 1..3 = fixed rung (see CUDA_PTX_* constants) */
+	int ptxRung;
+	/** ROCm agent index from the agent selector, -1 = map from the
+	 * OpenCL dropdown like before */
+	int rocmDevice;
+	/** stress test: continuous fill+verify passes until stopped */
+	bool stress;
 };
 
 /**
@@ -624,9 +854,11 @@ static DWORD WINAPI benchThread(LPVOID param) {
 					os << "FAILED (no CUDA device found)" << std::endl;
 				else
 					result = cudaBackend::run(idx, job->chunkMB, job->repeats,
-							os, observer, job->parallel);
+							os, observer, job->parallel, job->ptxRung);
 			} else if (job->backend == BACKEND_ROCM) {
-				int idx = mapDeviceIndex(BACKEND_ROCM, job->deviceName);
+				// the agent selector wins over the OpenCL name mapping
+				int idx = job->rocmDevice >= 0 ? job->rocmDevice
+						: mapDeviceIndex(BACKEND_ROCM, job->deviceName);
 				if (idx < 0)
 					os << "FAILED (no ROCm device found)" << std::endl;
 				else
@@ -742,7 +974,9 @@ static void fillPlatformCombo() {
 
 // ----------------------------------------------------------------- run logic
 
-static void startBenchmark() {
+/** start a benchmark (stress == false) or the stress test (true): both
+ * run until the backend finished or the Stop button is pressed */
+static void startBenchmark(bool stress) {
 	if (g_running)
 		return;
 	int p = (int) SendMessageA(g_platformCombo, CB_GETCURSEL, 0, 0);
@@ -760,20 +994,18 @@ static void startBenchmark() {
 	if (chunkMB <= 0)
 		chunkMB = CHUNK_SIZE_DEFAULT;
 
-	// lazy chunking checked (default) = the standard sequential
-	// behaviour, one chunk at a time; unchecked = parallel mode, one
-	// worker per CPU core writing one chunk each
-	bool lazy = SendMessageA(g_lazyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
-	int parallel = lazy ? 1 : (int) std::thread::hardware_concurrency();
-	if (parallel < 1)
-		parallel = 1;
+	// simultaneous chunks unchecked = the standard sequential behaviour,
+	// one chunk at a time; checked = the selected number of chunks run at
+	// the same time, one worker per chunk
+	int parallel = currentParallel();
 
 	g_running = true;
 	g_stopRequested = false;
 	// the run button doubles as the Stop button while the test runs
 	SetWindowTextA(g_runButton, "Stop");
-	setLogVisible(true);
-	setStatus("Running benchmark...");
+	/** the log window stays as it is while the test runs; it pops up with
+	 * the result when the test finishes (WM_APP_DONE) */
+	setStatus(stress ? "Running stress test..." : "Running benchmark...");
 
 	// OpenCL device name, used to map the selection onto CUDA/ROCm devices.
 	// p/d are CB_ERR (-1) when nothing is selected, so both need a lower
@@ -784,33 +1016,40 @@ static void startBenchmark() {
 		deviceName = g_platforms[p].devices[d].name;
 
 	appendLog("================================================================");
-	appendLog("Run: platform " + std::to_string(p) + ", device "
+	appendLog(std::string(stress ? "Stress test: " : "Run: ")
+			+ "platform " + std::to_string(p) + ", device "
 			+ std::to_string(d) + ", backend " + backendName(backend)
 			+ ", chunk " + std::to_string(chunkMB) + " MB, repeats "
 			+ std::to_string(BENCH_REPEATS) + ", "
-			+ (lazy ? "lazy chunking"
-					: "parallel chunks (" + std::to_string(parallel)
-						+ " workers)"));
+			+ (parallel > 1
+					? "simultaneous chunks (" + std::to_string(parallel)
+							+ " workers)"
+					: "sequential chunks"));
 
 	// reset the chunk map to "waiting" for the new run
 	rebuildGrid();
 
-	// console log mirror: one file per run in the folder the program
-	// was started from, with device name and date in the header
+	// console log mirror: one file per run in the folder the program was
+	// started from, but only when the "Log to file" checkbox is checked -
+	// unchecked, no log files are created at all
+	bool logToFile =
+			SendMessageA(g_logFileCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
 	{
 		std::lock_guard<std::mutex> lk(g_logFileMutex);
 		if (g_logFile.is_open())
 			g_logFile.close();
-		time_t now = time(NULL);
-		struct tm tmv;
-		localtime_s(&tmv, &now);
-		char stamp[32];
-		snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d%02d%02d",
-				tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-				tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-		std::string path = std::string("poclmembench_") + stamp
-				+ ".log";
-		g_logFile.open(path.c_str());
+		if (logToFile) {
+			time_t now = time(NULL);
+			struct tm tmv;
+			localtime_s(&tmv, &now);
+			char stamp[32];
+			snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d%02d%02d",
+					tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+					tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+			std::string path = std::string("poclmembench_") + stamp
+					+ ".log";
+			g_logFile.open(path.c_str());
+		}
 	}
 	if (g_logFile.is_open()) {
 		logFileLine("poclmembench " + std::to_string(poclmembench_VERSION_MAJOR)
@@ -829,9 +1068,12 @@ static void startBenchmark() {
 		logFileLine(std::string("backend:  ") + backendName(backend));
 		logFileLine("chunk:    " + std::to_string(chunkMB) + " MB");
 		logFileLine("repeats:  " + std::to_string(BENCH_REPEATS));
-		logFileLine("mode:     " + (lazy ? "lazy chunking"
-				: "parallel chunks (" + std::to_string(parallel)
-					+ " workers)"));
+		logFileLine(std::string("mode:     ")
+				+ (stress ? "stress test, " : "")
+				+ (parallel > 1
+						? "simultaneous chunks ("
+								+ std::to_string(parallel) + " workers)"
+						: "sequential chunks"));
 		logFileLine("================================================================");
 	}
 
@@ -844,6 +1086,12 @@ static void startBenchmark() {
 	job->chunkMB = chunkMB;
 	job->repeats = BENCH_REPEATS;
 	job->parallel = parallel;
+	// PTX era selection from the CUDA version selector
+	job->ptxRung = (int) SendMessageA(g_cudaCombo, CB_GETITEMDATA,
+			(WPARAM) SendMessageA(g_cudaCombo, CB_GETCURSEL, 0, 0), 0);
+	// ROCm agent selection from the agent selector, -1 when nothing chosen
+	job->rocmDevice = (int) SendMessageA(g_rocmCombo, CB_GETCURSEL, 0, 0);
+	job->stress = stress;
 	CreateThread(NULL, 0, benchThread, job, 0, NULL);
 }
 
@@ -886,68 +1134,124 @@ static void createControls(HWND hwnd) {
 	g_logFont = makeFont("Consolas", 10, false, FIXED_PITCH | FF_MODERN);
 
 	// --- row 1: platform + device dropdowns
-	makeControl("STATIC", "Platform:", SS_LEFT, 12, 16, 60, 16, hwnd, 0,
+	makeControl("STATIC", "Platform:", SS_LEFT, 12, 14, 58, 16, hwnd, 0,
 			uiFont);
 	g_platformCombo = makeControl("COMBOBOX", "",
-			CBS_DROPDOWNLIST | WS_VSCROLL, 75, 12, 320, 300, hwnd,
+			CBS_DROPDOWNLIST | WS_VSCROLL, 72, 10, 300, 300, hwnd,
 			ID_PLATFORM_COMBO, uiFont);
-	makeControl("STATIC", "Device:", SS_LEFT, 415, 16, 55, 16, hwnd, 0,
+	makeControl("STATIC", "Device:", SS_LEFT, 388, 14, 46, 16, hwnd, 0,
 			uiFont);
 	g_deviceCombo = makeControl("COMBOBOX", "",
-			CBS_DROPDOWNLIST | WS_VSCROLL, 475, 12, 270, 300, hwnd,
+			CBS_DROPDOWNLIST | WS_VSCROLL, 436, 10, 328, 300, hwnd,
 			ID_DEVICE_COMBO, uiFont);
 
-	// --- row 2: backend toggle group
-	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 42, 262, 42, hwnd,
+	// --- row 2: backend toggle group + conditional selectors + run buttons
+	makeControl("BUTTON", "Test backend", BS_GROUPBOX, 12, 38, 252, 44, hwnd,
 			0, uiFont);
 	g_radioOpencl = makeControl("BUTTON", "OpenCL",
-			BS_AUTORADIOBUTTON | WS_GROUP, 24, 60, 62, 18, hwnd, ID_RADIO_OPENCL,
+			BS_AUTORADIOBUTTON | WS_GROUP, 22, 54, 60, 18, hwnd, ID_RADIO_OPENCL,
 			uiFont);
-	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 88, 60,
-			52, 18, hwnd, ID_RADIO_CUDA, uiFont);
-	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 142, 60,
-			56, 18, hwnd, ID_RADIO_ROCM, uiFont);
-	g_radioVulkan = makeControl("BUTTON", "Vulkan", BS_AUTORADIOBUTTON, 200,
-			60, 62, 18, hwnd, ID_RADIO_VULKAN, uiFont);
+	g_radioCuda = makeControl("BUTTON", "CUDA", BS_AUTORADIOBUTTON, 84, 54,
+			50, 18, hwnd, ID_RADIO_CUDA, uiFont);
+	g_radioRocm = makeControl("BUTTON", "ROCm", BS_AUTORADIOBUTTON, 136, 54,
+			54, 18, hwnd, ID_RADIO_ROCM, uiFont);
+	g_radioVulkan = makeControl("BUTTON", "Vulkan", BS_AUTORADIOBUTTON, 192,
+			54, 62, 18, hwnd, ID_RADIO_VULKAN, uiFont);
 	SendMessageA(g_radioOpencl, BM_SETCHECK, BST_CHECKED, 0);
 
-	// --- row 2: chunk size + run + log toggle
-	makeControl("STATIC", "Chunk size:", SS_LEFT, 282, 60, 70, 16, hwnd, 0,
-			uiFont);
-	g_chunkCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 356, 56, 96,
-			300, hwnd, ID_CHUNK_COMBO, uiFont);
-	for (size_t i = 0; i < sizeof(CHUNK_SIZES) / sizeof(CHUNK_SIZES[0]); i++) {
-		std::string label = std::to_string(CHUNK_SIZES[i]) + " MB";
-		int idx = (int) SendMessageA(g_chunkCombo, CB_ADDSTRING, 0,
-				(LPARAM) label.c_str());
-		SendMessageA(g_chunkCombo, CB_SETITEMDATA, idx, CHUNK_SIZES[i]);
-		if (CHUNK_SIZES[i] == CHUNK_SIZE_DEFAULT)
-			SendMessageA(g_chunkCombo, CB_SETCURSEL, idx, 0);
+	// CUDA version selector (PTX era), only visible for the CUDA backend
+	g_cudaLabel = makeControl("STATIC", "PTX:", SS_LEFT, 276, 46, 30, 16,
+			hwnd, 0, uiFont);
+	g_cudaCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 308, 42, 206,
+			300, hwnd, ID_CUDA_COMBO, uiFont);
+	{
+		struct { const char *label; int rung; } ptxChoices[] = {
+			{ "Auto (full ladder)", CUDA_PTX_AUTO },
+			{ "CUDA 10.1+ (PTX ISA 6.4)", CUDA_PTX_101 },
+			{ "CUDA 6.0-10.0 (PTX ISA 4.0)", CUDA_PTX_60 },
+			{ "CUDA 5.0-5.5 (PTX ISA 3.1)", CUDA_PTX_50 },
+		};
+		for (size_t i = 0; i < sizeof(ptxChoices) / sizeof(ptxChoices[0]);
+				i++) {
+			int idx = (int) SendMessageA(g_cudaCombo, CB_ADDSTRING, 0,
+					(LPARAM) ptxChoices[i].label);
+			SendMessageA(g_cudaCombo, CB_SETITEMDATA, idx, ptxChoices[i].rung);
+			if (ptxChoices[i].rung == CUDA_PTX_AUTO)
+				SendMessageA(g_cudaCombo, CB_SETCURSEL, idx, 0);
+		}
 	}
-	g_runButton = makeControl("BUTTON", "Run test", BS_DEFPUSHBUTTON, 475, 54,
-			120, 28, hwnd, ID_RUN_BUTTON, uiFont);
-	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON, 600,
-			54, 155, 28, hwnd, ID_LOG_BUTTON, uiFont);
+	ShowWindow(g_cudaLabel, SW_HIDE);
+	ShowWindow(g_cudaCombo, SW_HIDE);
+
+	// ROCm agent selector, only visible for the ROCm backend; the entries
+	// are filled once the backend probe found AMD hardware
+	g_rocmLabel = makeControl("STATIC", "Agent:", SS_LEFT, 276, 46, 40, 16,
+			hwnd, 0, uiFont);
+	g_rocmCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL,
+			318, 42, 196, 300, hwnd, ID_ROCM_COMBO, uiFont);
+	ShowWindow(g_rocmLabel, SW_HIDE);
+	ShowWindow(g_rocmCombo, SW_HIDE);
+
+	g_runButton = makeControl("BUTTON", "Run Test", BS_DEFPUSHBUTTON, 526,
+			42, 100, 28, hwnd, ID_RUN_BUTTON, uiFont);
+	g_stressButton = makeControl("BUTTON", "Stress Test", BS_PUSHBUTTON, 630,
+			42, 116, 28, hwnd, ID_STRESS_BUTTON, uiFont);
 	EnableWindow(g_runButton, FALSE); // until platforms are enumerated
+	/** the stress backends arrive with the stress test update */
+	EnableWindow(g_stressButton, FALSE);
 
-	// --- lazy chunking checkbox, bottom row above the status bar
-	g_lazyCheck = makeControl("BUTTON",
-			"Lazy chunking (standard: one chunk at a time)",
-			BS_AUTOCHECKBOX, 12, 500, 360, 20, hwnd, ID_LAZY_CHECK, uiFont);
-	SendMessageA(g_lazyCheck, BM_SETCHECK, BST_CHECKED, 0);
-	/** red owner-drawn warning at the end of the row - plain statics
-	 * cannot carry a colour, so it paints itself in WM_DRAWITEM */
+	// --- row 3: chunk size + simultaneous chunks + log toggle
+	makeControl("STATIC", "Chunk size:", SS_LEFT, 12, 84, 70, 16, hwnd, 0,
+			uiFont);
+	g_chunkCombo = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 84, 80, 92,
+			300, hwnd, ID_CHUNK_COMBO, uiFont);
+	g_simulCheck = makeControl("BUTTON", "Simultaneous chunks",
+			BS_AUTOCHECKBOX, 188, 82, 148, 20, hwnd, ID_SIMUL_CHECK, uiFont);
+	SendMessageA(g_simulCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+	g_simulCores = makeControl("COMBOBOX", "", CBS_DROPDOWNLIST, 338, 80, 50,
+			300, hwnd, ID_SIMUL_CORES, uiFont);
+	{
+		unsigned n = std::thread::hardware_concurrency();
+		if (n == 0)
+			n = 1;
+		if (n > 64)
+			n = 64; /** a dropdown beyond that is not usable */
+		for (unsigned i = 1; i <= n; i++) {
+			int idx = (int) SendMessageA(g_simulCores, CB_ADDSTRING, 0,
+					(LPARAM) std::to_string(i).c_str());
+			SendMessageA(g_simulCores, CB_SETITEMDATA, idx, (int) i);
+			if (i == (n < 4 ? n : 4))
+				SendMessageA(g_simulCores, CB_SETCURSEL, idx, 0);
+		}
+	}
+	EnableWindow(g_simulCores, FALSE); /** until the checkbox is checked */
+	makeControl("STATIC", "cores", SS_LEFT, 392, 84, 34, 16, hwnd, 0, uiFont);
+	g_logButton = makeControl("BUTTON", "Log  \x96  show", BS_PUSHBUTTON,
+			664, 80, 92, 26, hwnd, ID_LOG_BUTTON, uiFont);
+
+	// --- warning row between the controls and the grid, only shown while
+	// more than 4 simultaneous chunks are selected; red owner-drawn,
+	// plain statics cannot carry a colour
 	g_warnFont = makeFont("Segoe UI", 9, true, VARIABLE_PITCH | FF_SWISS);
-	g_lazyWarning = makeControl("STATIC",
-			"[EXPERIMENTAL: UNCHECKING CAN CRASH YOUR SYSTEM]",
-			SS_OWNERDRAW | SS_NOPREFIX, 380, 500, 380, 20, hwnd,
-			ID_LAZY_WARN, g_warnFont);
+	g_simulWarning = makeControl("STATIC",
+			"[WARNING: more than 4 simultaneous chunks may cause stability "
+			"issues, or even crash your system]",
+			SS_OWNERDRAW | SS_NOPREFIX, 12, 102, 740, 16, hwnd,
+			ID_SIMUL_WARN, g_warnFont);
+	ShowWindow(g_simulWarning, SW_HIDE);
 
-	// --- log window (hidden until toggled)
-	g_logEdit = makeControl("EDIT", "",
+	// --- log window (hidden until toggled); a RichEdit when one loaded,
+	// so the completion lines can be bold and green/red
+	g_logEdit = makeControl(g_richClass ? g_richClass : "EDIT", "",
 			ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
 			12, 366, 740, 160, hwnd, ID_LOG_EDIT, g_logFont);
 	ShowWindow(g_logEdit, SW_HIDE); /** g_logVisible starts as false */
+
+	// --- "log to file" checkbox, bottom row above the status bar,
+	// positioned by layoutBottom(); unchecked = no log files at all
+	g_logFileCheck = makeControl("BUTTON", "Log to file", BS_AUTOCHECKBOX,
+			12, WINDOW_H - 60, 160, 20, hwnd, ID_LOGFILE_CHECK, uiFont);
+	SendMessageA(g_logFileCheck, BM_SETCHECK, BST_UNCHECKED, 0);
 
 	// --- status bar
 	g_status = makeControl(STATUSCLASSNAME, "",
@@ -962,6 +1266,7 @@ static void createControls(HWND hwnd) {
 	g_chunkBrushes[CS_FAILED] = CreateSolidBrush(COLOR_CHUNK_FAILED);
 	g_chunkPen = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
 
+	layoutBottom(hwnd);
 	rebuildGrid();
 }
 
@@ -984,24 +1289,16 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			int h = 24;
 			MoveWindow(g_status, 0, rc.bottom - h, rc.right, h, TRUE);
 		}
-		// the lazy chunking checkbox sits in the bottom row above the
-		// status bar
-		if (g_lazyCheck)
-			MoveWindow(g_lazyCheck, 12, rc.bottom - 24 - 26, 360, 20, TRUE);
-		// the warning sits right-aligned at the end of the same row
-		if (g_lazyWarning)
-			MoveWindow(g_lazyWarning, rc.right - 380 - 12,
-					rc.bottom - 24 - 26, 380, 20, TRUE);
-		// the console log stretches with the client area
-		layoutLog(hwnd);
+		// the chunk grid, the log and the "log to file" row stretch with
+		// the client area, the block map scales along with them
+		layoutBottom(hwnd);
 		return 0;
 	}
 
 	case WM_DRAWITEM: {
-		/** the red experimental warning next to the lazy chunking
-		 * checkbox owns its painting */
+		/** the red simultaneous chunks warning owns its painting */
 		DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *) lParam;
-		if (dis->CtlID == ID_LAZY_WARN) {
+		if (dis->CtlID == ID_SIMUL_WARN) {
 			HDC dc = dis->hDC;
 			HGDIOBJ oldFont = NULL;
 			COLORREF oldColor;
@@ -1009,8 +1306,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			if (g_warnFont)
 				oldFont = SelectObject(dc, g_warnFont);
 			oldColor = SetTextColor(dc, RGB(220, 0, 0));
-			DrawTextA(dc, "[EXPERIMENTAL: UNCHECKING CAN CRASH YOUR "
-					"SYSTEM]", -1, &dis->rcItem,
+			DrawTextA(dc, "[WARNING: more than 4 simultaneous chunks may "
+					"cause stability issues, or even crash your system]",
+					-1, &dis->rcItem,
 					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 			SetTextColor(dc, oldColor);
 			if (oldFont)
@@ -1044,7 +1342,19 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 					setStatus("Stopping after the current chunk...");
 				}
 			} else {
-				startBenchmark();
+				startBenchmark(false);
+			}
+			return 0;
+		}
+		if (id == ID_STRESS_BUTTON && code == BN_CLICKED) {
+			if (g_running) {
+				if (!g_stopRequested.load()) {
+					g_stopRequested = true;
+					appendLog("Stop requested, finishing the current chunk...");
+					setStatus("Stopping after the current chunk...");
+				}
+			} else {
+				startBenchmark(true);
 			}
 			return 0;
 		}
@@ -1052,10 +1362,25 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			setLogVisible(!g_logVisible);
 			return 0;
 		}
+		if (id == ID_SIMUL_CHECK && code == BN_CLICKED) {
+			// the core count dropdown is only usable while the checkbox
+			// is checked
+			bool on = SendMessageA(g_simulCheck, BM_GETCHECK, 0, 0)
+					== BST_CHECKED;
+			EnableWindow(g_simulCores, on);
+			updateSimulWarning();
+			return 0;
+		}
+		if (id == ID_SIMUL_CORES && code == CBN_SELCHANGE) {
+			updateSimulWarning();
+			return 0;
+		}
 		if (id == ID_RADIO_OPENCL || id == ID_RADIO_CUDA
 				|| id == ID_RADIO_ROCM || id == ID_RADIO_VULKAN) {
-			// the chunk map is sized from the selected backend's device
-			// memory, so it has to be rebuilt when the backend changes
+			// the backend specific selectors appear and disappear with
+			// the selection, and the chunk map is sized from the
+			// selected backend's device memory
+			updateBackendSelectors();
 			if (!g_running)
 				rebuildGrid();
 			return 0;
@@ -1067,8 +1392,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 				rebuildGrid();
 			return 0;
 		}
-		if ((id == ID_DEVICE_COMBO || id == ID_CHUNK_COMBO)
-				&& code == CBN_SELCHANGE) {
+		if ((id == ID_DEVICE_COMBO || id == ID_CHUNK_COMBO
+				|| id == ID_ROCM_COMBO) && code == CBN_SELCHANGE) {
 			if (!g_running)
 				rebuildGrid();
 			return 0;
@@ -1093,10 +1418,28 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
 	case WM_APP_DONE: {
 		g_running = false;
-		SetWindowTextA(g_runButton, "Run test");
+		SetWindowTextA(g_runButton, "Run Test");
 		EnableWindow(g_runButton, TRUE);
-		setStatus(wParam == 0 ? "RESULT: OK"
-				: wParam == 2 ? "RESULT: stopped" : "RESULT: FAILED");
+		/** when the log window is hidden the test pops it up with the
+		 * result, and the bottom status bar says finished or failed */
+		if (!g_logVisible)
+			setLogVisible(true);
+		if (wParam == 0) {
+			// bold green success line, plain mirror into the log file
+			appendLogStyled("Test has completed successfully without issues",
+					true, RGB(0, 160, 0));
+			logFileLine("Test has completed successfully without issues");
+			setStatus("Test completed successfully");
+		} else if (wParam == 1) {
+			// bold red failure line as soon as any chunk failed
+			appendLogStyled("Test has completed with ERRORS", true,
+					RGB(215, 0, 0));
+			logFileLine("Test has completed with ERRORS");
+			setStatus("Test completed with ERRORS");
+		} else {
+			appendLog("Test stopped by user");
+			setStatus("Test stopped by user");
+		}
 		return 0;
 	}
 
@@ -1112,6 +1455,22 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		EnableWindow(g_radioRocm, (wParam & 2) != 0);
 		EnableWindow(g_radioVulkan, (wParam & 4) != 0);
 		g_backendFlags = (unsigned) wParam;
+		// fill the ROCm agent selector: AMD GPUs become selectable even
+		// when no OpenCL platform exists on the machine
+		if (wParam & 2) {
+			g_rocmDevices = rocmBackend::enumerate();
+			SendMessageA(g_rocmCombo, CB_RESETCONTENT, 0, 0);
+			for (size_t i = 0; i < g_rocmDevices.size(); i++) {
+				std::string label = g_rocmDevices[i].name + " ("
+						+ std::to_string(g_rocmDevices[i].globalMem
+								/ (1024ull * 1024ull)) + " MB)";
+				SendMessageA(g_rocmCombo, CB_ADDSTRING, 0,
+						(LPARAM) label.c_str());
+			}
+			if (!g_rocmDevices.empty())
+				SendMessageA(g_rocmCombo, CB_SETCURSEL, 0, 0);
+		}
+		updateBackendSelectors();
 		// Run stays possible when a non-OpenCL backend is present even if
 		// this machine has no OpenCL platform at all
 		EnableWindow(g_runButton, (wParam & 7) != 0 || !g_platforms.empty());
@@ -1144,23 +1503,26 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		// double buffered painting of the chunk grid, clipped to the grid area
 		PAINTSTRUCT ps;
 		HDC hdc = BeginPaint(hwnd, &ps);
-		RECT gridRc = { GRID_X - 2, GRID_Y - 2, GRID_X + GRID_W + 2,
-				GRID_Y + GRID_H + 2 };
-		HRGN clip = CreateRectRgnIndirect(&gridRc);
-		SelectClipRgn(hdc, clip);
-		DeleteObject(clip);
+		if (g_gridRect.right > g_gridRect.left
+				&& g_gridRect.bottom > g_gridRect.top) {
+			HRGN clip = CreateRectRgnIndirect(&g_gridRect);
+			SelectClipRgn(hdc, clip);
+			DeleteObject(clip);
 
-		HDC mem = CreateCompatibleDC(hdc);
-		HBITMAP bmp = CreateCompatibleBitmap(hdc, GRID_W + 4, GRID_H + 4);
-		HBITMAP oldBmp = (HBITMAP) SelectObject(mem, bmp);
-		RECT local = { 0, 0, GRID_W + 4, GRID_H + 4 };
-		FillRect(mem, &local, GetSysColorBrush(COLOR_BTNFACE));
-		drawGrid(mem, -(GRID_X - 2), -(GRID_Y - 2));
-		BitBlt(hdc, GRID_X - 2, GRID_Y - 2, GRID_W + 4, GRID_H + 4, mem, 0, 0,
-				SRCCOPY);
-		SelectObject(mem, oldBmp);
-		DeleteDC(mem);
-		DeleteObject(bmp);
+			int w = g_gridRect.right - g_gridRect.left;
+			int h = g_gridRect.bottom - g_gridRect.top;
+			HDC mem = CreateCompatibleDC(hdc);
+			HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+			HBITMAP oldBmp = (HBITMAP) SelectObject(mem, bmp);
+			RECT local = { 0, 0, w, h };
+			FillRect(mem, &local, GetSysColorBrush(COLOR_BTNFACE));
+			drawGrid(mem);
+			BitBlt(hdc, g_gridRect.left, g_gridRect.top, w, h, mem, 0, 0,
+					SRCCOPY);
+			SelectObject(mem, oldBmp);
+			DeleteDC(mem);
+			DeleteObject(bmp);
+		}
 		EndPaint(hwnd, &ps);
 		return 0;
 	}
@@ -1171,14 +1533,15 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 			return 0;
 		int x = GET_X_LPARAM(lParam);
 		int y = GET_Y_LPARAM(lParam);
-		int step = g_layout.cell + g_layout.gap;
-		if (x < GRID_X || y < GRID_Y)
+		if (x < g_gridRect.left || y < g_gridRect.top
+				|| x >= g_gridRect.right || y >= g_gridRect.bottom)
 			return 0;
-		int col = (x - GRID_X) / step;
-		int row = (y - GRID_Y) / step;
+		int step = g_layout.cell + g_layout.gap;
+		int col = (x - g_gridRect.left) / step;
+		int row = (y - g_gridRect.top) / step;
 		// click must land inside a block, not in the gap
-		if (x - GRID_X - col * step > g_layout.cell
-				|| y - GRID_Y - row * step > g_layout.cell)
+		if (x - g_gridRect.left - col * step > g_layout.cell
+				|| y - g_gridRect.top - row * step > g_layout.cell)
 			return 0;
 		size_t idx = (size_t) row * (size_t) g_layout.cols + (size_t) col;
 		if (idx >= g_chunkStates.size() || g_chunkStates[idx] == CS_IDLE)
@@ -1211,6 +1574,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 	icc.dwSize = sizeof(icc);
 	icc.dwICC = ICC_STANDARD_CLASSES | ICC_BAR_CLASSES;
 	InitCommonControlsEx(&icc);
+
+	/** load a rich edit control for the log window before the main window
+	 * (and its controls) is created */
+	initRichEdit();
 
 	WNDCLASSA wc;
 	memset(&wc, 0, sizeof(wc));

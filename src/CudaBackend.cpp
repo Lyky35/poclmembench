@@ -282,7 +282,7 @@ std::string unavailableReason() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int parallel) {
+		const ChunkObserver &observer, int parallel, int ptxRung) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -356,11 +356,27 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	};
 	const size_t variantCount =
 			sizeof(kPtxVariants) / sizeof(kPtxVariants[0]);
+	// PTX era selection of the GUI: 0 = auto (all rungs, newest first),
+	// 1 = CUDA 10.1+ (both PTX ISA 6.4 rungs), 2 = CUDA 6.0-10.0
+	// (PTX ISA 4.0 rung), 3 = CUDA 5.0-5.5 (PTX ISA 3.1 rung); values
+	// outside 0..3 behave like auto
+	size_t firstVariant = 0;
+	size_t lastVariant = variantCount - 1;
+	if (ptxRung == 1) {
+		firstVariant = 0;
+		lastVariant = 1;
+	} else if (ptxRung == 2) {
+		firstVariant = 2;
+		lastVariant = 2;
+	} else if (ptxRung == 3) {
+		firstVariant = 3;
+		lastVariant = 3;
+	}
 	CUmodule module = NULL;
 	CUfunction function = NULL;
 	int loadedVariant = -1;
 	std::string attempts;
-	for (size_t v = 0; v < variantCount; v++) {
+	for (size_t v = firstVariant; v <= lastVariant; v++) {
 		CUresult r = g_cuda.cuModuleLoadData(&module, kPtxVariants[v].ptx);
 		if (r == 0)
 			r = g_cuda.cuModuleGetFunction(&function, module, "membench_fill");
@@ -401,8 +417,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		function = NULL;
 	}
 	if (loadedVariant < 0) {
-		out << "FAILED (kernel JIT/load, all " << variantCount
-				<< " PTX variants rejected): " << attempts << std::endl;
+		out << "FAILED (kernel JIT/load, "
+				<< (ptxRung >= 1 && ptxRung <= 3
+						? std::string("selected PTX rung rejected")
+						: std::string("all ")
+								+ std::to_string(lastVariant - firstVariant
+										+ 1) + " PTX variants rejected")
+				<< "): " << attempts << std::endl;
 		g_cuda.cuCtxDestroy(ctx);
 		return 1;
 	}
