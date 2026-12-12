@@ -350,10 +350,22 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	unsigned long long allocMem = freeBytes > headroom
 			? freeBytes - headroom
 			: freeBytes;
-	unsigned long long capacity = allocMem / chunkBytes;
+	unsigned long long partialPlan = 0;
+	/** uneven last chunk: the shared plan formula (VramPolicy.hpp) turns
+	 * the budget remainder into a smaller final slot */
+	unsigned long long capacity =
+			vramPlanChunks(allocMem, chunkBytes, &partialPlan);
+	const unsigned long long fullSlots =
+			partialPlan > 0 ? capacity - 1 : capacity;
 	if (maxChunks > 0 && (unsigned long long) maxChunks < capacity)
 		capacity = (unsigned long long) maxChunks;
+	/** the uneven final slot survived the maxChunks clamp? */
+	const bool hasPartial = partialPlan > 0 && fullSlots < capacity;
+	const unsigned long long partialBufSize = hasPartial ? partialPlan : 0;
 	std::vector<void *> buffers((size_t) capacity, NULL);
+	/** size of every slot (0 = not allocated yet): the uneven final slot
+	 * is smaller than a full chunk */
+	std::vector<size_t> bufferSizes((size_t) capacity, 0);
 	/** address range of every chunk allocation (0,0 = unknown), for the
 	 * VRAM diagnostics: chunk lines carry it, failing chunks get
 	 * clustered by it */
@@ -376,6 +388,10 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	// host side reference content (every 32 bit word = 125) and expected CRC
 	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), mSIZE);
+	/** uneven last chunk: the expected CRC of the partial chunk is the
+	 * CRC of the matching prefix of the fill pattern */
+	const uint32_t partialCrc = hasPartial
+			? crc32::compute(reference.data(), (size_t) partialBufSize) : 0;
 
 	out << "Running Bench test on:" << name << std::endl;
 	if (stress)
@@ -385,6 +401,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			<< headroom / (1024.0 * 1024.0)
 			<< " MB VRAM headroom for the driver and the system"
 			<< std::endl;
+	if (hasPartial)
+		out << "last slot: " << partialBufSize / (1024.0 * 1024.0)
+				<< " MB (budget remainder)" << std::endl;
 
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
 	// parallel > 1 spreads the chunks over one worker per CPU core
@@ -426,9 +445,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	 * host pattern buffer over the chunk - correct content, but PCIe
 	 * bound instead of VRAM speed.
 	 */
-	auto fillChunk = [&](void *dptr) -> hipError_t {
+	auto fillChunk = [&](void *dptr, size_t sz) -> hipError_t {
 		if (g_hip.hipMemsetD32 != NULL) {
-			hipError_t e = g_hip.hipMemsetD32(dptr, FILL_VALUE, mSIZE / 4);
+			hipError_t e = g_hip.hipMemsetD32(dptr, FILL_VALUE, sz / 4);
 			if (e == 0)
 				return 0;
 			if (!fillWarned.exchange(true)) {
@@ -442,8 +461,8 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			out << "WARNING: hipMemsetD32 not available, filling with host"
 					" pattern copies (PCIe bound)" << std::endl;
 		}
-		for (size_t off = 0; off < mSIZE; off += pattern.size()) {
-			const size_t n = std::min(mSIZE - off, pattern.size());
+		for (size_t off = 0; off < sz; off += pattern.size()) {
+			const size_t n = std::min(sz - off, pattern.size());
 			hipError_t e = g_hip.hipMemcpy((unsigned char *) dptr + off,
 					pattern.data(), n, HIP_MEMCPY_HTOH);
 			if (e != 0)
@@ -459,7 +478,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	 * headroom. Returns false when the run must stop (VRAM used up or the
 	 * allocation failed); the exhausted flag then stops every worker.
 	 */
-	auto allocChunk = [&](size_t b, void **outPtr) -> bool {
+	auto allocChunk = [&](size_t b, size_t sz, void **outPtr) -> bool {
 		std::lock_guard<std::mutex> lk(allocMutex);
 		if (buffers[b] != NULL) {
 			/** already allocated in an earlier stress pass: re-use it,
@@ -479,7 +498,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			}
 			return false;
 		}
-		if ((unsigned long long) freeNow < chunkBytes + headroom) {
+		if ((unsigned long long) freeNow < sz + headroom) {
 			exhausted = true;
 			if (!allocWarned.exchange(true)) {
 				std::lock_guard<std::mutex> outLk(outMutex);
@@ -491,7 +510,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			return false;
 		}
 		void *p = NULL;
-		if (g_hip.hipMalloc(&p, (size_t) chunkBytes) != 0) {
+		if (g_hip.hipMalloc(&p, sz) != 0) {
 			exhausted = true;
 			if (!allocWarned.exchange(true)) {
 				std::lock_guard<std::mutex> outLk(outMutex);
@@ -501,6 +520,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			return false;
 		}
 		buffers[b] = p;
+		bufferSizes[b] = sz;
 		allocatedChunks++;
 		/** the device address range of the allocation, for the VRAM
 		 * diagnostics; the pointer itself is the fallback */
@@ -518,7 +538,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		if (addrRanges[b].second == 0)
 			addrRanges[b] = failcluster::Range(
 					(unsigned long long) (uintptr_t) p,
-					(unsigned long long) ((uintptr_t) p + chunkBytes));
+					(unsigned long long) ((uintptr_t) p + sz));
 		*outPtr = p;
 		return true;
 	};
@@ -544,11 +564,19 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			const size_t b = nextChunk.fetch_add(1);
 			if (b >= (size_t) capacity)
 				break;
+			/** per-chunk size: the last slot is the smaller one when the
+			 * budget remainder was allocated as an uneven final chunk */
+			const size_t csz = (hasPartial && b + 1 == capacity)
+					? partialBufSize : chunkBytes;
 			void *dptr = NULL;
-			if (!allocChunk(b, &dptr))
+			if (!allocChunk(b, csz, &dptr))
 				break; /** exhausted: every worker stops at its next check */
 			const int nr = (int) b;
 			const int memStart = (int) (b * chunkMB);
+			const size_t cwords = csz / 4;
+			const size_t cszMB = csz >> 20;
+			const uint32_t chunkExpectedCrc =
+					(csz != chunkBytes) ? partialCrc : expectedCrc;
 			/** wall time of the whole chunk window (fill + readback +
 			 * CRC): the slow-chunk diagnostic separates GPU time from
 			 * host time */
@@ -559,7 +587,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				ChunkResult started;
 				started.index = nr;
 				started.startMB = memStart;
-				started.endMB = memStart + chunkMB;
+				started.endMB = memStart + cszMB;
 				started.phase = CHUNK_STARTED;
 				if (!observer(started)) { /** Stop button was pressed */
 					stopped = true;
@@ -574,14 +602,14 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				// stress mode: one untimed fill per chunk per pass, the
 				// synchronous readback below is ordered after it on the
 				// default stream, so no events and no warmup are needed
-				err = fillChunk(dptr);
+				err = fillChunk(dptr, csz);
 				timingOk = (err == 0);
 			} else {
 				// fill + time: one warmup, then the timed passes
-				err = fillChunk(dptr);
+				err = fillChunk(dptr, csz);
 				if (err == 0 && haveStream && haveEvents) {
 					g_hip.hipEventRecord(evStart, stream);
-					err = fillChunk(dptr);
+					err = fillChunk(dptr, csz);
 					g_hip.hipEventRecord(evEnd, stream);
 					if (g_hip.hipEventSynchronize(evEnd) != 0)
 						err = 1;
@@ -589,7 +617,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				timingOk = (err == 0);
 				for (int i = 0; i < repeats && timingOk; i++) {
 					auto t0 = std::chrono::steady_clock::now();
-					err = fillChunk(dptr);
+					err = fillChunk(dptr, csz);
 					auto t1 = std::chrono::steady_clock::now();
 					if (err != 0) {
 						timingOk = false;
@@ -598,7 +626,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 					if (haveStream && haveEvents) {
 						float ms = 0;
 						g_hip.hipEventRecord(evStart, stream);
-						fillChunk(dptr);
+						fillChunk(dptr, csz);
 						g_hip.hipEventRecord(evEnd, stream);
 						if (g_hip.hipEventSynchronize(evEnd) == 0
 								&& g_hip.hipEventElapsedTime(&ms, evStart,
@@ -618,9 +646,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			// buffer: no per chunk allocation and zeroing)
 			bool readOk = false;
 			if (timingOk) {
-				if (readback.size() < mSIZE)
-					readback.resize(mSIZE);
-				err = g_hip.hipMemcpy(readback.data(), dptr, mSIZE,
+				if (readback.size() < csz)
+					readback.resize(csz);
+				err = g_hip.hipMemcpy(readback.data(), dptr, csz,
 						HIP_MEMCPY_DTOH);
 				readOk = (err == 0);
 			}
@@ -630,15 +658,15 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			size_t artifacts = 0;
 			size_t firstBadWord = 0;
 			if (readOk) {
-				crc = crc32::compute(readback.data(), mSIZE);
-				if (crc != expectedCrc) {
+				crc = crc32::compute(readback.data(), csz);
+				if (crc != chunkExpectedCrc) {
 					/** the content is wrong: scan for the bad words so the
 					 * log can report how many and where. On a matching CRC
 					 * the scan would only cost a full extra pass over the
 					 * chunk for a 2^-32 event. */
 					const unsigned int *words =
 							(const unsigned int *) readback.data();
-					for (int w = 0; w < mCOUNT; w++) {
+					for (size_t w = 0; w < cwords; w++) {
 						if (words[w] != (unsigned int) FILL_VALUE) {
 							if (artifacts == 0)
 								firstBadWord = w;
@@ -649,9 +677,11 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			}
 
 			double avgMs = totalMs / repeats;
-			bool ok = timingOk && readOk && artifacts == 0 && crc == expectedCrc;
+			bool ok = timingOk && readOk && artifacts == 0
+					&& crc == chunkExpectedCrc;
 			const double speedGbs =
-					(timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+					(timingOk && avgMs > 0)
+							? csz / (double) avgMs / pow(2, 20) : 0;
 			/** per chunk memory figures for the log line: the free host
 			 * RAM everywhere and the free VRAM (hipMemGetInfo). An
 			 * over-allocating run shows up as a shrinking free-VRAM
@@ -678,7 +708,7 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
 						<< memStart << "-" << std::setw(4)
-						<< (memStart + chunkMB) << ")MB";
+						<< (memStart + cszMB) << ")MB";
 				out << " Speed: ";
 				if (speedGbs > 0)
 					out << std::fixed << std::setprecision(2) << speedGbs
@@ -700,8 +730,8 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				if (artifacts > 0)
 					out << "artifacts:" << artifacts << "(first@"
 							<< firstBadWord << ") ";
-				if (readOk && crc != expectedCrc)
-					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+				if (readOk && crc != chunkExpectedCrc)
+					out << "crc_mismatch(expected:" << toHex(chunkExpectedCrc)
 							<< ") ";
 				out << (ok ? "OK" : "FAILED");
 				out << " [free";
@@ -748,11 +778,11 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				done.phase = CHUNK_DONE;
 				done.index = nr;
 				done.startMB = memStart;
-				done.endMB = memStart + chunkMB;
+				done.endMB = memStart + cszMB;
 				done.speedGbs = speedGbs;
 				done.ok = ok;
 				done.crc = crc;
-				done.expectedCrc = expectedCrc;
+				done.expectedCrc = chunkExpectedCrc;
 				done.artifacts = artifacts;
 				done.firstBadWord = firstBadWord;
 				if (!timingOk)
@@ -810,10 +840,16 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			threads[t].join();
 	}
 
-	out << "allocated " << allocatedChunks.load() * chunkBytes << " bytes "
+	/** the real byte total: the uneven final slot is smaller than a full
+	 * chunk, so the size sum replaces the count times chunkBytes
+	 * (allocBytes: totalBytes is the device total from hipMemGetInfo) */
+	unsigned long long allocBytes = 0;
+	for (size_t i = 0; i < bufferSizes.size(); i++)
+		allocBytes += bufferSizes[i];
+	out << "allocated " << allocBytes << " bytes "
 			<< std::fixed << std::setprecision(2)
-			<< (double) (allocatedChunks.load() * chunkBytes)
-					/ (1024.0 * 1024.0 * 1024.0) << " GB" << std::endl;
+			<< (double) allocBytes / (1024.0 * 1024.0 * 1024.0)
+			<< " GB" << std::endl;
 
 	if (allocatedChunks.load() == 0) {
 		out << "FAILED (no buffers allocated)" << std::endl;
@@ -848,8 +884,13 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 		return 1;
 	}
 	out << "RESULT: OK (" << chunksDone.load()
-			<< " chunks verified, crc:" << toHex(expectedCrc) << ")"
-			<< std::endl;
+			<< " chunks verified, crc:" << toHex(expectedCrc);
+	/** the uneven final chunk verifies against the CRC of its own
+	 * prefix, not the full chunk CRC */
+	if (hasPartial)
+		out << ", last chunk " << partialBufSize / (1024.0 * 1024.0)
+				<< " MB crc:" << toHex(partialCrc);
+	out << ")" << std::endl;
 	return 0;
 }
 

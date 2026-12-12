@@ -211,7 +211,6 @@ int OclEngine::RunBench1(const std::string& function, int size,
 	 * size * 2^20 overflowed to zero at 4096 MB chunks (and beyond),
 	 * which crashed the run with a divide by zero in the chunk math */
 	const uint64_t mSIZE = (uint64_t) size * (1ull << 20);
-	const uint64_t mCOUNT = mSIZE / sizeof(cl_int4);
 	const size_t wordCount = (size_t) (mSIZE / sizeof(cl_int));
 
 	out << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
@@ -247,6 +246,15 @@ int OclEngine::RunBench1(const std::string& function, int size,
 	//host side reference content, the expected CRC of every chunk
 	std::vector<cl_int> host(wordCount, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(host.data(), mSIZE);
+	/** uneven last chunk: when the budget remainder was allocated as a
+	 * smaller final buffer, every per-chunk figure below uses its own
+	 * size; the expected CRC of the partial chunk is the CRC of the
+	 * matching prefix of the fill pattern */
+	const size_t lastBufSize = buffers.empty() ? 0
+			: (size_t) buffers.back().getInfo<CL_MEM_SIZE>();
+	const bool hasPartial = lastBufSize > 0 && lastBufSize < mSIZE;
+	const uint32_t partialCrc = hasPartial
+			? crc32::compute(host.data(), lastBufSize) : 0;
 
 	const size_t chunkCount = buffers.size();
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
@@ -314,7 +322,15 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			const std::chrono::steady_clock::time_point chunkStart =
 					std::chrono::steady_clock::now();
 			ChunkCheck chk;
-			chk.expectedCrc = expectedCrc;
+			/** per-chunk size: the last buffer is the smaller one when
+			 * the budget remainder was allocated as an uneven final
+			 * chunk */
+			const size_t csz = (hasPartial && b + 1 == chunkCount)
+					? lastBufSize : mSIZE;
+			const size_t cvecs = csz / 16;
+			const size_t cwords = csz / 4;
+			const size_t cszMB = csz >> 20;
+			chk.expectedCrc = (csz != mSIZE) ? partialCrc : expectedCrc;
 
 			// stress mode prints the chunk line only on failure (below),
 			// the quiet passes would flood the log
@@ -322,14 +338,14 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr;
 				out << " (" << std::setw(4) << memStart << "-" << std::setw(4)
-						<< (memStart + size) << ")MB";
+						<< (memStart + cszMB) << ")MB";
 			}
 
 			if (chunkObserver) {
 				ChunkResult started;
 				started.index = nr;
 				started.startMB = memStart;
-				started.endMB = memStart + size;
+				started.endMB = memStart + cszMB;
 				started.phase = CHUNK_STARTED;
 				if (!chunkObserver(started)) { /** Stop button was pressed */
 					stopped = true;
@@ -347,18 +363,18 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				// blocking readback below is queue ordered after it, so
 				// no events and no warmup are needed
 				if (chk.err == CL_SUCCESS) {
-					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(cvecs));
 					chk.step = "enqueueNDRangeKernel";
 				}
 			} else {
 				// warmup
 				if (chk.err == CL_SUCCESS) {
-					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(cvecs));
 					chk.step = "warmup enqueueNDRangeKernel";
 				}
 
 				for (int i = 0; i < repeats && chk.err == CL_SUCCESS; i++) { // repeat loop (for each buffer)
-					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT), cl::NullRange, NULL, &myEvent);
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(cvecs), cl::NullRange, NULL, &myEvent);
 					chk.step = "enqueueNDRangeKernel";
 					if (chk.err != CL_SUCCESS)
 						break;
@@ -381,7 +397,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 
 			//error check: read the whole chunk back to the host
 			if (chk.err == CL_SUCCESS) {
-				chk.err = wqueue.enqueueReadBuffer(buffers[b], CL_BLOCKING, 0, mSIZE,
+				chk.err = wqueue.enqueueReadBuffer(buffers[b], CL_BLOCKING, 0, csz,
 					readback.data());
 				chk.step = "enqueueReadBuffer";
 				chk.readOk = (chk.err == CL_SUCCESS);
@@ -392,9 +408,9 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			//reference always matched and made the check dead - the other
 			//backends hash their readback too)
 			if (chk.readOk) {
-				chk.crc = crc32::compute(readback.data(), mSIZE);
+				chk.crc = crc32::compute(readback.data(), csz);
 				const cl_int *words = readback.data();
-				for (size_t w = 0; w < wordCount; w++) {
+				for (size_t w = 0; w < cwords; w++) {
 					if (words[w] != FILL_VALUE) {
 						if (chk.artifacts == 0)
 							chk.firstBadWord = w;
@@ -406,7 +422,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			double avgMs = tick2 / pow(10, 6) / repeats;
 			const double speedGbs =
 					(chk.err == CL_SUCCESS && avgMs > 0)
-							? mSIZE / avgMs / pow(2, 20) : 0;
+							? csz / (double) avgMs / pow(2, 20) : 0;
 			/** per chunk memory figure for the log line: the free host
 			 * RAM everywhere. An over-allocating run shows up as a
 			 * shrinking free-VRAM column on the backends that can query
@@ -426,7 +442,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				if (stress)
 					out << "Chunk: " << std::setw(3) << nr << " ("
 							<< std::setw(4) << memStart << "-"
-							<< std::setw(4) << (memStart + size) << ")MB";
+							<< std::setw(4) << (memStart + cszMB) << ")MB";
 				out << " Speed: ";
 				if (speedGbs > 0)
 					out << std::fixed << std::setprecision(2) << speedGbs << " GByte/s ";
@@ -473,7 +489,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				std::lock_guard<std::mutex> lk(outMutex);
 				failRanges.push_back(failcluster::Range(
 						(unsigned long long) memStart,
-						(unsigned long long) (memStart + size)));
+						(unsigned long long) (memStart + cszMB)));
 			}
 
 			if (chunkObserver) {
@@ -484,7 +500,7 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				 * (it used to be shifted one chunk back, so the done
 				 * message described the wrong memory) */
 				result.startMB = (size_t) memStart;
-				result.endMB = (size_t) (memStart + size);
+				result.endMB = (size_t) (memStart + cszMB);
 				result.speedGbs = speedGbs;
 				result.ok = chk.ok();
 				result.crc = chk.crc;
@@ -609,14 +625,25 @@ size_t OclEngine::AllocBuffers(int chunkSize) {
 				<< "the fillable VRAM" << std::endl;
 		return 0;
 	}
-	size_t chunkCount = (size_t) (fillMem / mSIZE);
+	/** uneven last chunk: the shared plan formula (VramPolicy.hpp) turns
+	 * the budget remainder into a smaller final buffer */
+	unsigned long long partialPlan = 0;
+	size_t chunkCount = vramPlanChunks(fillMem, mSIZE, &partialPlan);
+	partialBufSize = (size_t) partialPlan;
+	const size_t fullChunks =
+			partialBufSize > 0 ? chunkCount - 1 : chunkCount;
+	if (partialBufSize > 0)
+		out << "last chunk: " << partialBufSize / (1UL << 20)
+				<< " MB (budget remainder)" << std::endl;
 	for (size_t i = 0; i < chunkCount; i++) {
+		const size_t csz =
+				(i == fullChunks) ? partialBufSize : (size_t) mSIZE;
 //		out << "Allocating chunk: " << std::setw(3) << i;
 		cl_int err = CL_SUCCESS;
-		cl::Buffer memBuf(context, 0, mSIZE, NULL, &err);
+		cl::Buffer memBuf(context, 0, csz, NULL, &err);
 		if (err == CL_SUCCESS && memBuf() != NULL) {
 			size_t check = memBuf.getInfo<CL_MEM_SIZE>();
-			if (check == mSIZE) {
+			if (check == csz) {
 				buffers.push_back(memBuf);
 //				out << " ok: " << check << " bytes" << std::endl;
 			} else {
@@ -628,8 +655,13 @@ size_t OclEngine::AllocBuffers(int chunkSize) {
 			out << "Problem !!! " << clErrorName(err) << std::endl;
 		}
 	}
-	out << "allocated " << buffers.size() * mSIZE << " bytes " << std::fixed << std::setprecision(2)
-			<< (buffers.size() * mSIZE) / pow(2, 30) << " GB" << std::endl;
+	/** the real byte total: the partial final buffer is smaller than a
+	 * full chunk, so the size sum replaces the chunk count times mSIZE */
+	unsigned long long totalBytes = 0;
+	for (size_t i = 0; i < buffers.size(); i++)
+		totalBytes += buffers[i].getInfo<CL_MEM_SIZE>();
+	out << "allocated " << totalBytes << " bytes " << std::fixed << std::setprecision(2)
+			<< (double) totalBytes / pow(2, 30) << " GB" << std::endl;
 	if (allocErrors > 0)
 		out << "Problem !!! " << allocErrors << " chunk(s) could not be allocated" << std::endl;
 	return buffers.size();
@@ -681,12 +713,17 @@ size_t OclEngine::plannedChunkCount(int chunkSize) const {
 	if (mSIZE <= 1)
 		return 0;
 	// same formula as AllocBuffers(): the total minus the reserved
-	// headroom, whole chunks only
+	// headroom, whole chunks plus the uneven final chunk
 	const cl_ulong globalMem = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
 	const cl_ulong headroom = vramHeadroomBytes(globalMem);
 	if (globalMem <= headroom)
 		return 0;
-	return (size_t) ((globalMem - headroom) / mSIZE);
+	const cl_ulong budget = globalMem - headroom;
+	/** the shared plan formula (VramPolicy.hpp): whole chunks plus the
+	 * uneven final chunk; a budget below one chunk plans nothing, the
+	 * same refusal AllocBuffers() makes */
+	unsigned long long partialPlan = 0;
+	return vramPlanChunks(budget, mSIZE, &partialPlan);
 }
 // -------------------------------------------------------------------------------
 OclEngine::~OclEngine() {

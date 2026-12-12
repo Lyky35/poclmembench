@@ -648,7 +648,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	 */
 	unsigned long long headroom = vramHeadroomBytes(totalMem);
 	unsigned long long allocMem = totalMem > headroom ? totalMem - headroom : 0;
-	unsigned long long chunkLimit = allocMem / chunkBytes;
+	unsigned long long partialPlan = 0;
+	/** uneven last chunk: the shared plan formula (VramPolicy.hpp) turns
+	 * the budget remainder into a smaller final chunk */
+	unsigned long long chunkLimit =
+			vramPlanChunks(allocMem, chunkBytes, &partialPlan);
+	const unsigned long long fullSlots =
+			partialPlan > 0 ? chunkLimit - 1 : chunkLimit;
 	out << "VRAM: " << totalMem / (1024ull * 1024ull)
 			<< " MB device-local heap, " << headroom / (1024ull * 1024ull)
 			<< " MB headroom reserved (Vulkan reports no free memory), "
@@ -656,6 +662,20 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			<< std::endl;
 	if (maxChunks > 0 && (unsigned long long) maxChunks < chunkLimit)
 		chunkLimit = (unsigned long long) maxChunks;
+	/** the uneven final slot survived the maxChunks clamp? */
+	const bool hasPartial = partialPlan > 0 && fullSlots < chunkLimit;
+	const unsigned long long partialBufSize = hasPartial ? partialPlan : 0;
+	if (hasPartial)
+		out << "last chunk: " << partialBufSize / (1024.0 * 1024.0)
+				<< " MB (budget remainder)" << std::endl;
+	if (chunkLimit == 0) {
+		/** the chunk does not fit into the fillable VRAM: fail with a
+		 * clear line instead of reporting an empty run as OK */
+		out << "Problem !!! chunk " << chunkMB << " MB does not fit into "
+				<< "the fillable VRAM" << std::endl;
+		s.release();
+		return 1;
+	}
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
 	// parallel > 1 spreads the chunks over one worker per CPU core
 	int workers = parallel <= 1 ? 1
@@ -1042,6 +1062,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	// kernel writes) and expected CRC
 	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
+	/** uneven last chunk: the expected CRC of the partial chunk is the
+	 * CRC of the matching prefix of the fill pattern */
+	const uint32_t partialCrc = hasPartial
+			? crc32::compute(reference.data(), (size_t) partialBufSize) : 0;
+	/** size of every chunk buffer (0 = not allocated yet): the uneven
+	 * final chunk is smaller than a full one; the record lambda copies
+	 * exactly this many bytes back */
+	std::vector<size_t> bufSizes((size_t) chunkLimit, 0);
 
 	out << "Running Bench test on:" << props.deviceName << std::endl;
 	if (stress)
@@ -1067,6 +1095,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		VkDescriptorSet set;
 		uint32_t qBase; /** first timestamp query of this worker */
 		size_t curBuf;  /** chunk the record lambda copies from */
+		uint32_t curVecs; /** uvec4 count of the current chunk: the
+		 *  uneven final chunk pushes its smaller count, the grid stride
+		 *  kernel then fills exactly that many vectors */
 	};
 
 	/**
@@ -1097,7 +1128,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				s.pipelineLayout, 0, 1, &w.set, 0, NULL);
 		g_vk.vkCmdPushConstants(w.cb, s.pipelineLayout,
 				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
-				&vectorCount);
+				&w.curVecs);
 		g_vk.vkCmdDispatch(w.cb, workGroups, 1, 1);
 		if (timed && s.queryPool != VK_NULL_HANDLE)
 			g_vk.vkCmdWriteTimestamp(w.cb,
@@ -1114,7 +1145,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			barrier.dstQueueFamilyIndex = s.queueFamily;
 			barrier.buffer = s.buffers[w.curBuf];
 			barrier.offset = 0;
-			barrier.size = chunkBytes;
+			barrier.size = bufSizes[w.curBuf];
 			g_vk.vkCmdPipelineBarrier(w.cb,
 					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier,
@@ -1123,7 +1154,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			memset(&region, 0, sizeof(region));
 			region.srcOffset = 0;
 			region.dstOffset = 0;
-			region.size = chunkBytes;
+			region.size = bufSizes[w.curBuf];
 			g_vk.vkCmdCopyBuffer(w.cb, s.buffers[w.curBuf], s.staging, 1,
 					&region);
 		}
@@ -1162,7 +1193,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				s.pipelineLayout, 0, 1, &w.set, 0, NULL);
 		g_vk.vkCmdPushConstants(w.cb, s.pipelineLayout,
 				VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unsigned int),
-				&vectorCount);
+				&w.curVecs);
 		for (int i = 0; i < count; i++) {
 			if (useTs)
 				g_vk.vkCmdWriteTimestamp(w.cb,
@@ -1275,6 +1306,16 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * (unsigned long long) chunkMB);
+			/** per-chunk size: the last chunk is the smaller one when the
+			 * budget remainder was allocated as an uneven final chunk */
+			const size_t csz = (hasPartial && b + 1 == chunkCount)
+					? partialBufSize : chunkBytes;
+			const size_t cwords = csz / 4;
+			const size_t cszMB = csz >> 20;
+			const uint32_t chunkExpectedCrc =
+					(csz != chunkBytes) ? partialCrc : expectedCrc;
+			w.curVecs = (uint32_t) (csz / 16);
+			bufSizes[b] = csz;
 			/** wall time of the whole chunk window (fill + readback +
 			 * CRC): the slow-chunk diagnostic separates GPU time from
 			 * host time */
@@ -1284,7 +1325,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				ChunkResult started;
 				started.index = nr;
 				started.startMB = memStart;
-				started.endMB = memStart + chunkMB;
+				started.endMB = memStart + cszMB;
 				started.phase = CHUNK_STARTED;
 				if (!observer(started)) { /** Stop button was pressed */
 					stopped = true;
@@ -1300,7 +1341,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			VkBufferCreateInfo bc;
 			memset(&bc, 0, sizeof(bc));
 			bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-			bc.size = chunkBytes;
+			bc.size = (VkDeviceSize) csz;
 			bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 					| VK_BUFFER_USAGE_TRANSFER_DST_BIT
 					| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -1366,8 +1407,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				size_t slabWant = slabBytes;
 				const size_t chunksLeft = chunkLimit > allocatedChunks.load()
 						? (size_t) (chunkLimit - allocatedChunks.load()) : 1;
-				if ((unsigned long long) chunksLeft * chunkBytes < slabWant)
-					slabWant = (size_t) (chunksLeft * chunkBytes);
+				/** the bytes the plan still needs: every remaining slot a
+				 * full chunk, the uneven final slot its smaller size */
+				const unsigned long long bytesLeft =
+						(unsigned long long) (chunksLeft - 1) * chunkBytes
+						+ (hasPartial ? partialBufSize : chunkBytes);
+				if (bytesLeft < slabWant)
+					slabWant = (size_t) bytesLeft;
 				if (req.size > slabWant)
 					slabWant = req.size;
 				if (s.slabMem != VK_NULL_HANDLE
@@ -1411,7 +1457,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					done.phase = CHUNK_DONE;
 					done.index = nr;
 					done.startMB = memStart;
-					done.endMB = memStart + chunkMB;
+					done.endMB = memStart + cszMB;
 					done.ok = false;
 					done.error = "allocation failed";
 					observer(done);
@@ -1443,7 +1489,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			memset(&dbi, 0, sizeof(dbi));
 			dbi.buffer = s.buffers[b];
 			dbi.offset = 0;
-			dbi.range = chunkBytes;
+			dbi.range = csz;
 			VkWriteDescriptorSet wds;
 			memset(&wds, 0, sizeof(wds));
 			wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1544,11 +1590,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				if (err == VK_SUCCESS) {
 					void *mapped = NULL;
 					err = g_vk.vkMapMemory(s.device, s.stagingMemory, 0,
-							chunkBytes, 0, &mapped);
+							(VkDeviceSize) csz, 0, &mapped);
 					readOk = (err == VK_SUCCESS && mapped != NULL);
 					if (readOk) {
-						crc = crc32::compute(mapped, (size_t) mSIZE);
-						if (crc != expectedCrc) {
+						crc = crc32::compute(mapped, csz);
+						if (crc != chunkExpectedCrc) {
 							/** the content is wrong: scan for the bad
 							 * words so the log can report how many and
 							 * where. On a matching CRC the scan would
@@ -1557,7 +1603,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 							 * 2^-32 event. */
 							const unsigned int *words =
 									(const unsigned int *) mapped;
-							for (int word = 0; word < mCOUNT; word++) {
+							for (size_t word = 0; word < cwords; word++) {
 								if (words[word] != FILL_VALUE) {
 									if (artifacts == 0)
 										firstBadWord = word;
@@ -1572,9 +1618,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 			double avgMs = totalMs / repeats;
 			bool ok = timingOk && readOk && artifacts == 0
-					&& crc == expectedCrc;
+					&& crc == chunkExpectedCrc;
 			const double speedGbs =
-					(timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+					(timingOk && avgMs > 0)
+							? csz / (double) avgMs / pow(2, 20) : 0;
 			/** per chunk memory figure for the log line: the free host
 			 * RAM (Vulkan has no free-VRAM query, the heap budget line at
 			 * the start of the run carries the VRAM side). An
@@ -1604,7 +1651,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
 						<< memStart << "-" << std::setw(4)
-						<< (memStart + chunkMB) << ")MB";
+						<< (memStart + cszMB) << ")MB";
 				out << " Speed: ";
 				if (speedGbs > 0)
 					out << std::fixed << std::setprecision(2) << speedGbs
@@ -1613,14 +1660,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					out << "n/a ";
 				if (timingOk && timingDiverged && hostMsTotal > 0)
 					out << "(host clock: " << std::fixed << std::setprecision(2)
-							<< (double) mSIZE * (double) repeats / hostMsTotal
+							<< (double) csz * (double) repeats / hostMsTotal
 									/ pow(2, 20) << " GByte/s) ";
 				out << "crc:" << toHex(crc) << " ";
 				/** the GPU address range of this chunk when the buffer
 				 * device address extension is available */
 				if (s.bufAddrs[b] != 0)
 					out << "addr:0x" << std::hex << s.bufAddrs[b] << "-0x"
-							<< (s.bufAddrs[b] + chunkBytes) << std::dec
+							<< (s.bufAddrs[b] + csz) << std::dec
 							<< " ";
 				if (!timingOk)
 					out << "error:vk result " << err << " ";
@@ -1629,8 +1676,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				if (artifacts > 0)
 					out << "artifacts:" << artifacts << "(first@"
 							<< firstBadWord << ") ";
-				if (readOk && crc != expectedCrc)
-					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+				if (readOk && crc != chunkExpectedCrc)
+					out << "crc_mismatch(expected:" << toHex(chunkExpectedCrc)
 							<< ") ";
 				out << (ok ? "OK" : "FAILED");
 				out << " [free ram:" << ramAvail / (1024ull * 1024ull)
@@ -1668,11 +1715,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					failRanges.push_back(failcluster::Range(
 							(unsigned long long) s.bufAddrs[b],
 							(unsigned long long) (s.bufAddrs[b]
-									+ chunkBytes)));
+									+ csz)));
 				else if (!g_vk.vkGetBufferDeviceAddress)
 					failRanges.push_back(failcluster::Range(
 							(unsigned long long) memStart,
-							(unsigned long long) (memStart + chunkMB)));
+							(unsigned long long) (memStart + cszMB)));
 			}
 
 			if (observer) {
@@ -1680,11 +1727,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				done.phase = CHUNK_DONE;
 				done.index = nr;
 				done.startMB = memStart;
-				done.endMB = memStart + chunkMB;
+				done.endMB = memStart + cszMB;
 				done.speedGbs = speedGbs;
 				done.ok = ok;
 				done.crc = crc;
-				done.expectedCrc = expectedCrc;
+				done.expectedCrc = chunkExpectedCrc;
 				done.artifacts = artifacts;
 				done.firstBadWord = firstBadWord;
 				if (!timingOk)
@@ -1733,10 +1780,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			threads[t].join();
 	}
 
-	out << "allocated " << allocatedChunks.load() * chunkBytes << " bytes "
-			<< std::fixed << std::setprecision(2) << (double)
-				(allocatedChunks.load() * chunkBytes)
-				/ (1024.0 * 1024.0 * 1024.0) << " GB" << std::endl;
+	/** the real byte total: the uneven final chunk is smaller than a full
+	 * one, so the size sum replaces the count times chunkBytes */
+	unsigned long long allocBytes = 0;
+	for (size_t i = 0; i < bufSizes.size(); i++)
+		allocBytes += bufSizes[i];
+	out << "allocated " << allocBytes << " bytes "
+			<< std::fixed << std::setprecision(2)
+			<< (double) allocBytes / (1024.0 * 1024.0 * 1024.0)
+			<< " GB" << std::endl;
 
 	// VRAM diagnostics: cluster the failing chunks by address (or by MB
 	// offsets when the device has no buffer device addresses)
@@ -1766,7 +1818,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	if (failedChunks == 0) {
 		out << "RESULT: OK (" << allocatedChunks.load() << " chunks verified, crc:"
-				<< toHex(expectedCrc) << ")" << std::endl;
+				<< toHex(expectedCrc);
+		/** the uneven final chunk verifies against the CRC of its own
+		 * prefix, not the full chunk CRC */
+		if (hasPartial)
+			out << ", last chunk " << partialBufSize / (1024.0 * 1024.0)
+					<< " MB crc:" << toHex(partialCrc);
+		out << ")" << std::endl;
 		return 0;
 	}
 	out << "RESULT: FAILED (" << failedChunks.load() << "/" << allocatedChunks.load()

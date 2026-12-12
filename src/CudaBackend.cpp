@@ -659,21 +659,35 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		allocMem = freeMem > headroom ? freeMem - headroom : freeMem;
 	}
 	std::vector<CUdeviceptr> buffers;
+	/** size of every allocated buffer: the uneven final chunk is smaller
+	 * than a full one */
+	std::vector<size_t> bufferSizes;
 	/** address range of every chunk allocation, for the VRAM diagnostics
 	 * (chunk lines carry it, failing chunks get clustered by it) */
 	std::vector<failcluster::Range> addrRanges;
-	// whole chunks only: the (chunkBytes - 1) trick could plan one chunk
-	// more than fits, and the last cuMemAlloc then failed with a
-	// "Problem !!!" line although the budget was met
-	for (unsigned long long i = 0; i < allocMem / chunkBytes; i++) {
+	/** uneven last chunk: the shared plan formula (VramPolicy.hpp) turns
+	 * the budget remainder into a smaller final allocation */
+	unsigned long long partialPlan = 0;
+	const size_t plannedChunks =
+			vramPlanChunks(allocMem, chunkBytes, &partialPlan);
+	const size_t partialBufSize = (size_t) partialPlan;
+	const size_t fullChunks =
+			partialBufSize > 0 ? plannedChunks - 1 : plannedChunks;
+	if (partialBufSize > 0)
+		out << "last chunk: " << partialBufSize / (1ull << 20)
+				<< " MB (budget remainder)" << std::endl;
+	for (size_t i = 0; i < plannedChunks; i++) {
+		const size_t csz =
+				(i == fullChunks) ? partialBufSize : (size_t) chunkBytes;
 		CUdeviceptr p = 0;
-		if (g_cuda.cuMemAlloc(&p, (size_t) chunkBytes) == 0) {
+		if (g_cuda.cuMemAlloc(&p, csz) == 0) {
 			buffers.push_back(p);
+			bufferSizes.push_back(csz);
 			/** the driver knows the exact allocation range; fall back to
 			 * the pointer itself, which is the allocation base for our
 			 * own cuMemAlloc results */
 			CUdeviceptr base = p;
-			size_t rangeSize = (size_t) chunkBytes;
+			size_t rangeSize = csz;
 			if (g_cuda.cuMemGetAddressRange) {
 				CUdeviceptr rbase = 0;
 				size_t rsize = 0;
@@ -698,24 +712,33 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		g_cuda.cuCtxDestroy(ctx);
 		return 1;
 	}
-	out << "allocated " << buffers.size() * chunkBytes << " bytes "
+	/** the real byte total: the partial final buffer is smaller than a
+	 * full chunk, so the size sum replaces the count times chunkBytes */
+	unsigned long long totalBytes = 0;
+	for (size_t i = 0; i < bufferSizes.size(); i++)
+		totalBytes += bufferSizes[i];
+	out << "allocated " << totalBytes << " bytes "
 			<< std::fixed << std::setprecision(2)
-			<< (double) (buffers.size() * chunkBytes) / (1024.0 * 1024.0 *
-					1024.0) << " GB" << std::endl;
+			<< (double) totalBytes / (1024.0 * 1024.0 * 1024.0)
+			<< " GB" << std::endl;
 
 	const unsigned long long mSIZE = chunkBytes;
 	const int mCOUNT = (int) (mSIZE / sizeof(int)); // number of int32 words
-	const int vectorCount = (int) (mSIZE / 16);     // number of int4 vectors
 
 	// host side reference content (every int32 word = 125, exactly what the
 	// kernel's (int4)125 writes) and expected CRC
 	std::vector<unsigned int> reference((size_t) mCOUNT, FILL_VALUE);
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
+	/** uneven last chunk: when the budget remainder became a smaller
+	 * final buffer, every per-chunk figure uses its own size; the
+	 * expected CRC of the partial chunk is the CRC of the matching
+	 * prefix of the fill pattern */
+	const bool hasPartial = !bufferSizes.empty()
+			&& bufferSizes.back() < (size_t) chunkBytes;
+	const uint32_t partialCrc = hasPartial
+			? crc32::compute(reference.data(), bufferSizes.back()) : 0;
 
 	out << "Running Bench test on:" << deviceName << std::endl;
-
-	const unsigned grid =
-			(unsigned) ((vectorCount + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
 	const size_t chunkCount = buffers.size();
 	// parallel <= 1 keeps the sequential one-chunk-at-a-time behaviour,
@@ -772,12 +795,24 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			const std::chrono::steady_clock::time_point chunkStart =
 					std::chrono::steady_clock::now();
 			CUdeviceptr dptr = buffers[b];
+			/** per-chunk size: the last buffer is the smaller one when
+			 * the budget remainder was allocated as an uneven final
+			 * chunk */
+			const size_t csz = (hasPartial && b + 1 == chunkCount)
+					? partialBufSize : (size_t) chunkBytes;
+			const int cvecs = (int) (csz / 16);
+			const int cwords = (int) (csz / 4);
+			const size_t cszMB = csz >> 20;
+			const uint32_t chunkExpectedCrc =
+					(csz != (size_t) chunkBytes) ? partialCrc : expectedCrc;
+			const unsigned cgrid =
+					(unsigned) ((cvecs + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
 			if (observer) {
 				ChunkResult started;
 				started.index = nr;
 				started.startMB = memStart;
-				started.endMB = memStart + chunkMB;
+				started.endMB = memStart + cszMB;
 				started.phase = CHUNK_STARTED;
 				if (!observer(started)) { /** Stop button was pressed */
 					stopped = true;
@@ -786,7 +821,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			}
 
 			// kernel parameters: destination pointer + element count
-			int n = vectorCount;
+			int n = cvecs;
 			void *args[2] = { &dptr, &n };
 
 			CUresult err = 0;
@@ -797,16 +832,16 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				// synchronous readback below is stream ordered after it,
 				// so no events and no warmup are needed and the GPU stays
 				// as busy as possible
-				err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+				err = g_cuda.cuLaunchKernel(function, cgrid, 1, 1, BLOCK_SIZE,
 						1, 1, 0, stream, args, NULL);
 				timingOk = (err == 0);
 			} else {
 				// warmup
-				err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+				err = g_cuda.cuLaunchKernel(function, cgrid, 1, 1, BLOCK_SIZE,
 						1, 1, 0, stream, args, NULL);
 				if (err == 0) {
 					g_cuda.cuEventRecord(evStart, stream);
-					g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+					g_cuda.cuLaunchKernel(function, cgrid, 1, 1, BLOCK_SIZE,
 							1, 1, 0, stream, args, NULL);
 					g_cuda.cuEventRecord(evEnd, stream);
 					g_cuda.cuEventSynchronize(evEnd);
@@ -816,7 +851,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				timingOk = (err == 0);
 				for (int i = 0; i < repeats && timingOk; i++) {
 					g_cuda.cuEventRecord(evStart, stream);
-					err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+					err = g_cuda.cuLaunchKernel(function, cgrid, 1, 1, BLOCK_SIZE,
 							1, 1, 0, stream, args, NULL);
 					if (err != 0) {
 						timingOk = false;
@@ -837,8 +872,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			bool readOk = false;
 			std::vector<unsigned char> readback;
 			if (timingOk) {
-				readback.assign((size_t) mSIZE, 0);
-				err = g_cuda.cuMemcpyDtoH(readback.data(), dptr, (size_t) mSIZE);
+				readback.assign(csz, 0);
+				err = g_cuda.cuMemcpyDtoH(readback.data(), dptr, csz);
 				readOk = (err == 0);
 			}
 
@@ -847,9 +882,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			size_t artifacts = 0;
 			size_t firstBadWord = 0;
 			if (readOk) {
-				crc = crc32::compute(readback.data(), (size_t) mSIZE);
+				crc = crc32::compute(readback.data(), csz);
 				const unsigned int *words = (const unsigned int *) readback.data();
-				for (int w = 0; w < mCOUNT; w++) {
+				for (int w = 0; w < cwords; w++) {
 					if (words[w] != (unsigned int) FILL_VALUE) {
 						if (artifacts == 0)
 							firstBadWord = w;
@@ -860,9 +895,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 			double avgMs = totalMs / repeats;
 			bool ok = timingOk && readOk && artifacts == 0
-					&& crc == expectedCrc;
+					&& crc == chunkExpectedCrc;
 			const double speedGbs =
-					(timingOk && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
+					(timingOk && avgMs > 0)
+							? csz / (double) avgMs / pow(2, 20) : 0;
 			/** per chunk memory figures for the log line: the free host
 			 * RAM everywhere and the free VRAM (cuMemGetInfo, the worker
 			 * context is current). An over-allocating run shows up as a
@@ -888,7 +924,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			if (!stress || !ok) {
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
-						<< memStart << "-" << (memStart + chunkMB)
+						<< memStart << "-" << (memStart + cszMB)
 						<< ")MB";
 				out << " Speed: ";
 				if (speedGbs > 0)
@@ -911,8 +947,8 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				if (artifacts > 0)
 					out << "artifacts:" << artifacts << "(first@"
 							<< firstBadWord << ") ";
-				if (readOk && crc != expectedCrc)
-					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+				if (readOk && crc != chunkExpectedCrc)
+					out << "crc_mismatch(expected:" << toHex(chunkExpectedCrc)
 							<< ") ";
 				out << (ok ? "OK" : "FAILED");
 				out << " [free";
@@ -959,11 +995,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				done.phase = CHUNK_DONE;
 				done.index = nr;
 				done.startMB = memStart;
-				done.endMB = memStart + chunkMB;
+				done.endMB = memStart + cszMB;
 				done.speedGbs = speedGbs;
 				done.ok = ok;
 				done.crc = crc;
-				done.expectedCrc = expectedCrc;
+				done.expectedCrc = chunkExpectedCrc;
 				done.artifacts = artifacts;
 				done.firstBadWord = firstBadWord;
 				if (!timingOk)
@@ -1049,7 +1085,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 
 	if (failedChunks == 0) {
 		out << "RESULT: OK (" << buffers.size() << " chunks verified, crc:"
-				<< toHex(expectedCrc) << ")" << std::endl;
+				<< toHex(expectedCrc);
+		/** the uneven final chunk verifies against the CRC of its own
+		 * prefix, not the full chunk CRC */
+		if (hasPartial)
+			out << ", last chunk " << partialBufSize / (1ull << 20)
+					<< " MB crc:" << toHex(partialCrc);
+		out << ")" << std::endl;
 		return 0;
 	}
 	out << "RESULT: FAILED (" << failedChunks << "/" << buffers.size()

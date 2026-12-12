@@ -29,6 +29,37 @@ inline unsigned long long vramHeadroomBytes(unsigned long long totalMem) {
 }
 
 /**
+ * Chunk plan for a fill budget: whole chunks plus, when the remainder
+ * (int4 aligned, at least 1 MB) reaches a full megabyte, one smaller
+ * uneven final chunk that consumes the rest instead of leaving it
+ * unused. A budget smaller than one chunk plans nothing - the run cannot
+ * benchmark the requested chunk size and fails with a clear line instead
+ * of silently shrinking every chunk.
+ *
+ * Every backend (OpenCL, CUDA, ROCm, Vulkan) and the GUI chunk map plan
+ * with this one formula, so the map shows exactly what the run will
+ * allocate. Returns the chunk count; *partialBytes receives the size of
+ * the uneven final chunk (0 when every chunk is the same size or the
+ * plan is empty).
+ */
+inline size_t vramPlanChunks(unsigned long long budgetBytes,
+		unsigned long long chunkBytes, unsigned long long *partialBytes) {
+	if (partialBytes)
+		*partialBytes = 0;
+	if (chunkBytes == 0 || budgetBytes < chunkBytes)
+		return 0;
+	size_t full = (size_t) (budgetBytes / chunkBytes);
+	unsigned long long rem = budgetBytes % chunkBytes;
+	rem &= ~15ull; /** int4 aligned: the fill kernels write uvec4 */
+	if (rem >= (1ull << 20)) {
+		if (partialBytes)
+			*partialBytes = rem;
+		return full + 1;
+	}
+	return full;
+}
+
+/**
  * Available physical host RAM in bytes (0 when the platform cannot report
  * it). Every worker holds one chunk-sized readback buffer and the run
  * keeps a chunk-sized reference on the host, so with huge chunks many

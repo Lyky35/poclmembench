@@ -61,6 +61,9 @@ class OclEngine {
 	cl::Device device;
 	cl::Context context;
 	std::vector<cl::Buffer> buffers;
+	/** size of the uneven final buffer when the budget remainder was
+	 * allocated as a smaller last chunk, 0 when all chunks are equal */
+	size_t partialBufSize = 0;
 	bool checksFailed;
 	size_t allocErrors;
 	std::ostream &out;

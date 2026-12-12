@@ -163,6 +163,10 @@ static unsigned g_backendFlags = 0;
 
 static std::vector<ChunkState> g_chunkStates;
 static std::vector<ChunkResult> g_chunkResults;
+/** MB of the uneven final chunk when the plan's budget remainder became a
+ * smaller last block, 0 when every block is the same size: the map draws
+ * the last block at its share of the cell width */
+static unsigned g_partialMB = 0;
 
 /** block layout of the chunk grid, computed from the chunk count */
 struct GridLayout {
@@ -715,6 +719,7 @@ static void rebuildGrid() {
 	hideChunkPopup();
 	rebuildChunkCombo();
 	size_t n = 0;
+	g_partialMB = 0;
 	unsigned long long deviceMem = selectedDeviceMem();
 	if (deviceMem > 0) {
 		/** 64 bit: "unsigned long" is 32 bit on Windows, so the size
@@ -732,10 +737,20 @@ static void rebuildGrid() {
 			if (freeMem > 0 && freeMem < budget)
 				budget = freeMem;
 			unsigned long long headroom = vramHeadroomBytes(deviceMem);
-			n = budget > headroom ? (size_t) ((budget - headroom) / mSIZE)
-					: 0;
-			if (n > 100000)
+			unsigned long long budgetBytes =
+					budget > headroom ? budget - headroom : 0;
+			/** uneven last chunk: the shared plan formula
+			 * (VramPolicy.hpp) turns the budget remainder into a
+			 * smaller final block - the map shows exactly what the
+			 * run will allocate */
+			unsigned long long partialPlan = 0;
+			n = vramPlanChunks(budgetBytes, mSIZE, &partialPlan);
+			g_partialMB = partialPlan > 0
+					? (unsigned) (partialPlan >> 20) : 0;
+			if (n > 100000) {
 				n = 100000; // sanity cap
+				g_partialMB = 0;
+			}
 		}
 	}
 	g_chunkStates.assign(n, CS_IDLE);
@@ -794,9 +809,23 @@ static void drawGrid(HDC hdc) {
 		int col = (int) (i % g_layout.cols);
 		int x = left + col * (g_layout.cell + g_layout.gap);
 		int y = top + offY + row * (g_layout.cell + g_layout.gap);
+		/** the uneven final block: drawn at its share of the cell
+		 * width, so the map shows the budget remainder instead of a
+		 * full sized last block */
+		int w = g_layout.cell;
+		if (g_partialMB > 0 && i + 1 == g_chunkStates.size()) {
+			unsigned long long chunkMB =
+					(unsigned long long) currentChunkMB();
+			w = chunkMB > 0
+					? (int) ((unsigned long long) g_layout.cell
+							* g_partialMB / chunkMB)
+					: g_layout.cell;
+			if (w < 2)
+				w = 2;
+		}
 		HGDIOBJ oldBrush = SelectObject(hdc, g_chunkBrushes[g_chunkStates[i]]);
 		HGDIOBJ oldPen = SelectObject(hdc, pen);
-		RoundRect(hdc, x, y, x + g_layout.cell, y + g_layout.cell, 3, 3);
+		RoundRect(hdc, x, y, x + w, y + g_layout.cell, 3, 3);
 		SelectObject(hdc, oldBrush);
 		SelectObject(hdc, oldPen);
 	}
@@ -1891,13 +1920,26 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		int row = (y - g_gridRect.top - offY) / step;
 		if (row < 0)
 			return 0; // above the centred block map
-		// click must land inside a block, not in the gap
-		if (x - g_gridRect.left - col * step > g_layout.cell
-				|| y - g_gridRect.top - offY - row * step > g_layout.cell)
-			return 0;
 		size_t idx = (size_t) row * (size_t) g_layout.cols + (size_t) col;
 		if (idx >= g_chunkStates.size() || g_chunkStates[idx] == CS_IDLE)
 			return 0; // nothing verified for this chunk yet
+		/** the uneven final block is drawn narrower: clicks beside the
+		 * sliver land in the gap, not in the block */
+		int cellW = g_layout.cell;
+		if (g_partialMB > 0 && idx + 1 == g_chunkStates.size()) {
+			unsigned long long chunkMB =
+					(unsigned long long) currentChunkMB();
+			if (chunkMB > 0) {
+				cellW = (int) ((unsigned long long) g_layout.cell
+						* g_partialMB / chunkMB);
+				if (cellW < 2)
+					cellW = 2;
+			}
+		}
+		// click must land inside a block, not in the gap
+		if (x - g_gridRect.left - col * step > cellW
+				|| y - g_gridRect.top - offY - row * step > g_layout.cell)
+			return 0;
 		showChunkPopup(x, y, g_chunkResults[idx]);
 		return 0;
 	}
