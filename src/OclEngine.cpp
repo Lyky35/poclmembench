@@ -205,9 +205,12 @@ int OclEngine::RunBench1(const std::string& function, int size,
 		return 1;
 	}
 
-	unsigned long mSIZE = size * (unsigned long) pow(2, 20);
-	unsigned long mCOUNT = mSIZE / sizeof(cl_int4);
-	size_t wordCount = mSIZE / sizeof(cl_int);
+	/** 64 bit on purpose: on Windows "unsigned long" is only 32 bit, so
+	 * size * 2^20 overflowed to zero at 4096 MB chunks (and beyond),
+	 * which crashed the run with a divide by zero in the chunk math */
+	const uint64_t mSIZE = (uint64_t) size * (1ull << 20);
+	const uint64_t mCOUNT = mSIZE / sizeof(cl_int4);
+	const size_t wordCount = (size_t) (mSIZE / sizeof(cl_int));
 
 	out << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
 	/**
@@ -254,12 +257,16 @@ int OclEngine::RunBench1(const std::string& function, int size,
 	std::atomic<bool> stopped(false);
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
+	/** shared chunk counter: parallel workers pull the next chunk from
+	 * it instead of owning a fixed contiguous range, so the load stays
+	 * balanced down to the very last chunk */
+	std::atomic<size_t> nextChunk(0);
 	std::mutex outMutex;
 	/** MB ranges of the failing chunks, clustered at the end (OpenCL has
 	 * no device address API, the other backends cluster by address) */
 	std::vector<failcluster::Range> failRanges;
 
-	auto runRange = [&](size_t begin, size_t end) {
+	auto runWorker = [&]() {
 		// per worker kernel clone and readback buffer
 		cl_int kerr = CL_SUCCESS;
 		cl::Kernel kernel(prg, function.c_str(), &kerr);
@@ -283,9 +290,16 @@ int OclEngine::RunBench1(const std::string& function, int size,
 					<< std::endl;
 			return;
 		}
-		for (size_t b = begin; b < end && !stopped.load(); b++) {
+		/** pull chunks from the shared counter until they run out: a
+		 * worker that draws slow chunks cannot slow the others down, and
+		 * no worker is left with a long tail alone (the old contiguous
+		 * range split made 3+ workers crawl over the last chunks) */
+		while (!stopped.load()) {
+			const size_t b = nextChunk.fetch_add(1);
+			if (b >= chunkCount)
+				break;
 			const int nr = (int) b;
-			const int memStart = (int) (b * (unsigned long) size);
+			const int memStart = (int) (b * (uint64_t) size);
 			ChunkCheck chk;
 			chk.expectedCrc = expectedCrc;
 
@@ -360,9 +374,12 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				chk.readOk = (chk.err == CL_SUCCESS);
 			}
 
-			//crc + artifact check of the read back content
+			//crc + artifact check of the read back content: the CRC runs
+			//over the READBACK, not over the host reference (hashing the
+			//reference always matched and made the check dead - the other
+			//backends hash their readback too)
 			if (chk.readOk) {
-				chk.crc = crc32::compute(host.data(), mSIZE);
+				chk.crc = crc32::compute(readback.data(), mSIZE);
 				const cl_int *words = readback.data();
 				for (size_t w = 0; w < wordCount; w++) {
 					if (words[w] != FILL_VALUE) {
@@ -412,8 +429,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 				ChunkResult result;
 				result.phase = CHUNK_DONE;
 				result.index = nr;
-				result.startMB = memStart - size;
-				result.endMB = memStart;
+				/** the same MB range as the CHUNK_STARTED notification
+				 * (it used to be shifted one chunk back, so the done
+				 * message described the wrong memory) */
+				result.startMB = (size_t) memStart;
+				result.endMB = (size_t) (memStart + size);
 				result.speedGbs =
 						(chk.err == CL_SUCCESS && avgMs > 0) ? mSIZE / avgMs / pow(2, 20) : 0;
 				result.ok = chk.ok();
@@ -436,19 +456,13 @@ int OclEngine::RunBench1(const std::string& function, int size,
 		size_t pass = 0;
 		do {
 			pass++;
+			nextChunk = 0; /** every pass sweeps all chunks again */
 			if (workers <= 1) {
-				runRange(0, chunkCount);
+				runWorker();
 			} else {
 				std::vector<std::thread> threads;
-				for (int t = 0; t < workers; t++) {
-					size_t begin =
-							chunkCount * (size_t) t / (size_t) workers;
-					size_t end =
-							chunkCount * (size_t) (t + 1) / (size_t) workers;
-					if (begin == end)
-						continue;
-					threads.push_back(std::thread(runRange, begin, end));
-				}
+				for (int t = 0; t < workers; t++)
+					threads.push_back(std::thread(runWorker));
 				for (size_t t = 0; t < threads.size(); t++)
 					threads[t].join();
 			}
@@ -460,16 +474,11 @@ int OclEngine::RunBench1(const std::string& function, int size,
 			}
 		} while (!stopped.load());
 	} else if (workers <= 1) {
-		runRange(0, chunkCount);
+		runWorker();
 	} else {
 		std::vector<std::thread> threads;
-		for (int t = 0; t < workers; t++) {
-			size_t begin = chunkCount * (size_t) t / (size_t) workers;
-			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
-			if (begin == end)
-				continue;
-			threads.push_back(std::thread(runRange, begin, end));
-		}
+		for (int t = 0; t < workers; t++)
+			threads.push_back(std::thread(runWorker));
 		for (size_t t = 0; t < threads.size(); t++)
 			threads[t].join();
 	}
@@ -521,7 +530,16 @@ int OclEngine::RunBench1(const std::string& function, int size,
 }
 // -------------------------------------------------------------------------------
 size_t OclEngine::AllocBuffers(int chunkSize) {
-	unsigned long mSIZE = chunkSize * (int)pow(2,20);
+	/** 64 bit: on Windows "unsigned long" is 32 bit, chunkSize * 2^20
+	 * overflowed to zero at 4096 MB and the chunk count below divided
+	 * by zero - the crash on chunk sizes above 2048 MB */
+	const uint64_t mSIZE = chunkSize > 0
+			? (uint64_t) chunkSize * (1ull << 20) : 0;
+	if (mSIZE == 0) {
+		out << "Problem !!! invalid chunk size " << chunkSize << " MB"
+				<< std::endl;
+		return 0;
+	}
 	cl_ulong mGlobalMemSize = device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
 	/** OpenCL reports no free memory, so the run fills everything but a
 	 * headroom the same rule as the CUDA/ROCm backends reserve (total/16,
@@ -606,11 +624,14 @@ cl_ulong OclEngine::globalMemory() const {
 size_t OclEngine::plannedChunkCount(int chunkSize) const {
 	if (chunkSize <= 0)
 		return 0;
-	unsigned long mSIZE = chunkSize * (unsigned long) pow(2, 20);
+	// 64 bit: the old 32 bit "unsigned long" wrapped to zero at 4096 MB
+	// chunks and the map came back empty
+	const uint64_t mSIZE = (uint64_t) chunkSize * (1ull << 20);
 	if (mSIZE <= 1)
 		return 0;
 	// same formula as AllocBuffers()
-	return device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>() / (mSIZE - 1);
+	return (size_t) (device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>()
+			/ (mSIZE - 1));
 }
 // -------------------------------------------------------------------------------
 OclEngine::~OclEngine() {

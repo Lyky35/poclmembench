@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <richedit.h>
 #include <atomic>
+#include <cstdint>
 #include <ctime>
 #include <fstream>
 #include <mutex>
@@ -697,8 +698,10 @@ static void rebuildGrid() {
 	size_t n = 0;
 	unsigned long long deviceMem = selectedDeviceMem();
 	if (deviceMem > 0) {
-		unsigned long mSIZE =
-				(unsigned long) currentChunkMB() * (1024ul * 1024ul);
+		/** 64 bit: "unsigned long" is 32 bit on Windows, so the size
+		 * wrapped to zero at 4096 MB chunks and the map came back empty */
+		uint64_t mSIZE =
+				(uint64_t) currentChunkMB() * (1024ull * 1024ull);
 		if (mSIZE > 1) {
 			// same fill model as OclEngine::AllocBuffers(): everything
 			// but the reserved headroom (total/16, minimum 128 MB)

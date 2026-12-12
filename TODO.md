@@ -143,3 +143,37 @@ Working list, top to bottom. Commit + push after each completed step.
       block map is additionally centred vertically (gridOffsetY()) inside
       the space under the legend so a short map (few large chunks) does not
       hug the top edge, and the click hit-test follows the same offset.
+
+## Round 4 feedback: big chunks crash, 3+ worker tail, Vulkan speed
+
+- [x] Chunk sizes above 2048 MB crash the app (24 GB RX 7900 XTX):
+      "unsigned long" is 32 bit on Windows, so `chunkSize * 2^20`
+      overflowed to zero at 4096 MB chunks - the GUI chunk map came back
+      empty (rebuildGrid) and the run died with a divide by zero in
+      OclEngine::AllocBuffers (fillMem / mSIZE with mSIZE == 0). All size
+      math in OclEngine (RunBench1, AllocBuffers, plannedChunkCount) and
+      the GUI grid count is now 64 bit, with a zero-size guard in
+      AllocBuffers. CUDA/ROCm/Vulkan were already 64 bit.
+- [x] CRC check was dead in the OpenCL engine: the per-chunk CRC hashed
+      the HOST reference buffer instead of the readback, so it always
+      matched. It now hashes the readback like the other backends.
+- [x] CHUNK_DONE notification reported the MB range one chunk earlier
+      than CHUNK_STARTED (startMB = memStart - size underflowed for chunk
+      0); both now report the same range.
+- [x] Simultaneous chunks over 2 misbehaving (2 cores fine, 3+ crawling
+      on the last chunks): OpenCL, CUDA and Vulkan ran workers over fixed
+      contiguous ranges - a worker that drew slow chunks stranded the tail
+      of its range. All three now pull chunks from a shared atomic counter
+      like the ROCm backend, so the load stays balanced to the last chunk
+      (stress mode resets the counter per pass).
+- [~] Vulkan very slow to start allocating + only 37-38 GB/s:
+      - device order: discrete GPUs now rank above integrated ones, so a
+        machine with iGPU + dGPU defaults to the dGPU (an iGPU fill lands
+        at roughly 37-38 GB/s on DDR5 - the likely explanation if the GUI
+        defaulted to it);
+      - a small warmup dispatch right after setup absorbs the driver's
+        first-dispatch shader compilation (seconds on some drivers), so
+        the first chunk starts promptly instead of looking stuck;
+      - the chunk memory type line ("device-local" vs "SYSTEM memory")
+        and the host-clock cross check stay as the diagnostics; waiting
+        for the user's log to confirm which of these applies.

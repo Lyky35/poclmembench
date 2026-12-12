@@ -717,11 +717,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<bool> stopped(false);
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
+	/** shared chunk counter: parallel workers pull the next chunk from
+	 * it instead of owning a fixed contiguous range, so the load stays
+	 * balanced down to the very last chunk */
+	std::atomic<size_t> nextChunk(0);
 	std::mutex outMutex;
 	/** address ranges of the failing chunks, clustered at the end */
 	std::vector<failcluster::Range> failRanges;
 
-	auto runRange = [&](size_t begin, size_t end) {
+	auto runWorker = [&]() {
 		// the context must be current on every thread that launches;
 		// worker threads push it themselves
 		if (g_cuda.cuCtxPushCurrent)
@@ -735,7 +739,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		CUevent evStart = NULL, evEnd = NULL;
 		g_cuda.cuEventCreate(&evStart, 0);
 		g_cuda.cuEventCreate(&evEnd, 0);
-		for (size_t b = begin; b < end && !stopped.load(); b++) {
+		/** pull chunks from the shared counter until they run out: a
+		 * worker that draws slow chunks cannot slow the others down, and
+		 * no worker is left with a long tail alone (the old contiguous
+		 * range split made 3+ workers crawl over the last chunks) */
+		while (!stopped.load()) {
+			const size_t b = nextChunk.fetch_add(1);
+			if (b >= chunkCount)
+				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * chunkMB);
 			CUdeviceptr dptr = buffers[b];
@@ -911,19 +922,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		size_t pass = 0;
 		do {
 			pass++;
+			nextChunk = 0; /** every pass sweeps all chunks again */
 			if (workers <= 1) {
-				runRange(0, chunkCount);
+				runWorker();
 			} else {
 				std::vector<std::thread> threads;
-				for (int t = 0; t < workers; t++) {
-					size_t begin =
-							chunkCount * (size_t) t / (size_t) workers;
-					size_t end =
-							chunkCount * (size_t) (t + 1) / (size_t) workers;
-					if (begin == end)
-						continue;
-					threads.push_back(std::thread(runRange, begin, end));
-				}
+				for (int t = 0; t < workers; t++)
+					threads.push_back(std::thread(runWorker));
 				for (size_t t = 0; t < threads.size(); t++)
 					threads[t].join();
 			}
@@ -935,16 +940,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			}
 		} while (!stopped.load());
 	} else if (workers <= 1) {
-		runRange(0, chunkCount);
+		runWorker();
 	} else {
 		std::vector<std::thread> threads;
-		for (int t = 0; t < workers; t++) {
-			size_t begin = chunkCount * (size_t) t / (size_t) workers;
-			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
-			if (begin == end)
-				continue;
-			threads.push_back(std::thread(runRange, begin, end));
-		}
+		for (int t = 0; t < workers; t++)
+			threads.push_back(std::thread(runWorker));
 		for (size_t t = 0; t < threads.size(); t++)
 			threads[t].join();
 	}

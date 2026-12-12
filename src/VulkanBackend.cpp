@@ -84,6 +84,7 @@ struct VkApi {
 	PFN_vkResetFences vkResetFences;
 	PFN_vkQueueSubmit vkQueueSubmit;
 	PFN_vkWaitForFences vkWaitForFences;
+	PFN_vkDeviceWaitIdle vkDeviceWaitIdle;
 	PFN_vkResetCommandBuffer vkResetCommandBuffer;
 	PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
 	PFN_vkEndCommandBuffer vkEndCommandBuffer;
@@ -217,6 +218,7 @@ private:
 		LOADVK(vkResetFences)
 		LOADVK(vkQueueSubmit)
 		LOADVK(vkWaitForFences)
+		LOADVK(vkDeviceWaitIdle)
 		LOADVK(vkResetCommandBuffer)
 		LOADVK(vkBeginCommandBuffer)
 		LOADVK(vkEndCommandBuffer)
@@ -295,27 +297,33 @@ unsigned long long deviceLocalBytes(
 }
 
 /**
- * Order the physical devices the same way everywhere: hardware GPUs first,
- * software fallbacks (WARP, llvmpipe, ...) last. Both enumerate() and run()
- * call this, so the index the GUI maps a device name onto is the index run()
- * uses.
+ * Order the physical devices the same way everywhere: discrete GPUs first,
+ * integrated GPUs (the iGPU of a CPU with graphics) after them, software
+ * fallbacks (WARP, llvmpipe, ...) last. Both enumerate() and run() call
+ * this, so the index the GUI maps a device name onto is the index run()
+ * uses. The discrete-first ranking matters on machines with both a dGPU
+ * and an iGPU: the GUI defaults to the first entry, and benchmarking the
+ * iGPU instead of the dGPU reads as a device that is "much too slow".
  */
 void sortGpusFirst(std::vector<VkPhysicalDevice> &devices) {
-	std::vector<size_t> isGpu(devices.size(), 0);
+	std::vector<uint32_t> rank(devices.size(), 0);
 	for (size_t i = 0; i < devices.size(); i++) {
 		VkPhysicalDeviceProperties props;
 		memset(&props, 0, sizeof(props));
 		g_vk.vkGetPhysicalDeviceProperties(devices[i], &props);
-		isGpu[i] = (props.deviceType
-				== VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-				|| props.deviceType
-					== VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 1 : 0;
+		if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+			rank[i] = 2;
+		else if (props.deviceType
+				== VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+			rank[i] = 1;
+		else
+			rank[i] = 0; /** CPU, virtual or unknown */
 	}
 	std::vector<size_t> order(devices.size());
 	for (size_t i = 0; i < order.size(); i++)
 		order[i] = i;
 	std::stable_sort(order.begin(), order.end(),
-			[&isGpu](size_t a, size_t b) { return isGpu[a] > isGpu[b]; });
+			[&rank](size_t a, size_t b) { return rank[a] > rank[b]; });
 	std::vector<VkPhysicalDevice> sorted(devices.size());
 	for (size_t i = 0; i < sorted.size(); i++)
 		sorted[i] = devices[order[i]];
@@ -893,6 +901,120 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		}
 	}
 
+	/**
+	 * Small warmup dispatch before the chunk loop: on many drivers the
+	 * first dispatch of a pipeline triggers the actual shader compilation
+	 * (seconds on some), which would otherwise land on the first chunk's
+	 * warmup dispatch and make the run look stuck right after "Running
+	 * Bench test on". One workgroup-sized dispatch here pays that one
+	 * time cost during setup instead. Every failure is ignored - the
+	 * warmup only moves the cost earlier, the chunk loop warms up again
+	 * anyway. Worker 0's descriptor set is re-pointed at its first chunk
+	 * before any dispatch, so the warmup binding does not leak into the
+	 * run.
+	 */
+	{
+		VkBufferCreateInfo bc;
+		memset(&bc, 0, sizeof(bc));
+		bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bc.size = (VkDeviceSize) BLOCK_SIZE * 16; /** one workgroup of uvec4 */
+		bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VkBuffer warm = VK_NULL_HANDLE;
+		VkDeviceMemory warmMem = VK_NULL_HANDLE;
+		if (g_vk.vkCreateBuffer(s.device, &bc, NULL, &warm) == VK_SUCCESS) {
+			VkMemoryRequirements req;
+			memset(&req, 0, sizeof(req));
+			g_vk.vkGetBufferMemoryRequirements(s.device, warm, &req);
+			uint32_t typeIndex = (uint32_t) -1;
+			for (uint32_t t = 0; t < 32 && typeIndex == (uint32_t) -1; t++)
+				if (req.memoryTypeBits & (1u << t))
+					typeIndex = t;
+			if (typeIndex != (uint32_t) -1) {
+				VkMemoryAllocateInfo mi;
+				memset(&mi, 0, sizeof(mi));
+				mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+				mi.allocationSize = req.size ? req.size : 1;
+				mi.memoryTypeIndex = typeIndex;
+				if (g_vk.vkAllocateMemory(s.device, &mi, NULL, &warmMem)
+						== VK_SUCCESS
+						&& g_vk.vkBindBufferMemory(s.device, warm, warmMem,
+								0) == VK_SUCCESS) {
+					VkDescriptorBufferInfo dbi;
+					memset(&dbi, 0, sizeof(dbi));
+					dbi.buffer = warm;
+					dbi.offset = 0;
+					dbi.range = VK_WHOLE_SIZE;
+					VkWriteDescriptorSet wds;
+					memset(&wds, 0, sizeof(wds));
+					wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+					wds.dstSet = descriptorSets[0];
+					wds.dstBinding = 0;
+					wds.descriptorCount = 1;
+					wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+					wds.pBufferInfo = &dbi;
+					g_vk.vkUpdateDescriptorSets(s.device, 1, &wds, 0, NULL);
+					VkCommandBuffer wb = VK_NULL_HANDLE;
+					VkCommandBufferAllocateInfo cabi;
+					memset(&cabi, 0, sizeof(cabi));
+					cabi.sType =
+							VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+					cabi.commandPool = s.commandPool;
+					cabi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+					cabi.commandBufferCount = 1;
+					VkCommandBufferBeginInfo bi;
+					memset(&bi, 0, sizeof(bi));
+					bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+					bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+					VkFence wf = VK_NULL_HANDLE;
+					VkFenceCreateInfo fc;
+					memset(&fc, 0, sizeof(fc));
+					fc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+					if (g_vk.vkCreateFence(s.device, &fc, NULL, &wf)
+									== VK_SUCCESS
+							&& g_vk.vkAllocateCommandBuffers(s.device, &cabi,
+									&wb) == VK_SUCCESS
+							&& g_vk.vkBeginCommandBuffer(wb, &bi)
+									== VK_SUCCESS) {
+						const unsigned int warmCount = BLOCK_SIZE;
+						g_vk.vkCmdBindPipeline(wb,
+								VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
+						g_vk.vkCmdBindDescriptorSets(wb,
+								VK_PIPELINE_BIND_POINT_COMPUTE,
+								s.pipelineLayout, 0, 1, &descriptorSets[0],
+								0, NULL);
+						g_vk.vkCmdPushConstants(wb, s.pipelineLayout,
+								VK_SHADER_STAGE_COMPUTE_BIT, 0,
+								sizeof(unsigned int), &warmCount);
+						g_vk.vkCmdDispatch(wb, 1, 1, 1);
+						if (g_vk.vkEndCommandBuffer(wb) == VK_SUCCESS) {
+							VkSubmitInfo si;
+							memset(&si, 0, sizeof(si));
+							si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+							si.commandBufferCount = 1;
+							si.pCommandBuffers = &wb;
+							if (g_vk.vkQueueSubmit(workerQueues[0], 1, &si,
+									wf) == VK_SUCCESS) {
+								if (g_vk.vkWaitForFences(s.device, 1, &wf,
+										VK_TRUE,
+										5000000000ull) != VK_SUCCESS)
+									/** timed out: drain first so the
+									 * destroy below does not race the
+									 * GPU */
+									g_vk.vkDeviceWaitIdle(s.device);
+							}
+						}
+					}
+					if (wf != VK_NULL_HANDLE)
+						g_vk.vkDestroyFence(s.device, wf, NULL);
+				}
+			}
+			g_vk.vkDestroyBuffer(s.device, warm, NULL);
+		}
+		if (warmMem != VK_NULL_HANDLE)
+			g_vk.vkFreeMemory(s.device, warmMem, NULL);
+	}
+
 	const unsigned long long mSIZE = chunkBytes;
 	const int mCOUNT = (int) (mSIZE / sizeof(unsigned int)); // number of int32 words
 	const int vectorCount = (int) (mSIZE / 16);     // number of uvec4 vectors
@@ -1070,6 +1192,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> failedChunks(0);
 	std::atomic<size_t> chunksDone(0);
 	std::atomic<size_t> allocatedChunks(0);
+	/** shared chunk counter: parallel workers pull the next chunk from
+	 * it instead of owning a fixed contiguous range, so the load stays
+	 * balanced down to the very last chunk */
+	std::atomic<size_t> nextChunk(0);
 	std::mutex outMutex;
 	std::mutex readbackMutex; /** serialises the shared staging readback */
 	std::mutex slabMutex; /** serialises the slab suballocation */
@@ -1086,7 +1212,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	s.buffers.assign(chunkCount, VK_NULL_HANDLE);
 	s.bufAddrs.assign(chunkCount, 0);
 
-	auto runRange = [&](size_t begin, size_t end, int t) {
+	auto runWorker = [&](int t) {
 		WorkerCtx w;
 		w.queue = workerQueues[t % workerQueues.size()];
 		w.set = descriptorSets[t];
@@ -1114,7 +1240,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			out << "FAILED (fence creation)" << std::endl;
 			return;
 		}
-		for (size_t b = begin; b < end && !stopped.load(); b++) {
+		/** pull chunks from the shared counter until they run out: a
+		 * worker that draws slow chunks cannot slow the others down, and
+		 * no worker is left with a long tail alone (the old contiguous
+		 * range split made 3+ workers crawl over the last chunks) */
+		while (!stopped.load()) {
+			const size_t b = nextChunk.fetch_add(1);
+			if (b >= chunkCount)
+				break;
 			const int nr = (int) b;
 			const int memStart = (int) (b * (unsigned long long) chunkMB);
 			if (observer) {
@@ -1496,19 +1629,13 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		size_t pass = 0;
 		do {
 			pass++;
+			nextChunk = 0; /** every pass sweeps all chunks again */
 			if (workers <= 1) {
-				runRange(0, chunkCount, 0);
+				runWorker(0);
 			} else {
 				std::vector<std::thread> threads;
-				for (int t = 0; t < workers; t++) {
-					size_t begin =
-							chunkCount * (size_t) t / (size_t) workers;
-					size_t end =
-							chunkCount * (size_t) (t + 1) / (size_t) workers;
-					if (begin == end)
-						continue;
-					threads.push_back(std::thread(runRange, begin, end, t));
-				}
+				for (int t = 0; t < workers; t++)
+					threads.push_back(std::thread(runWorker, t));
 				for (size_t t = 0; t < threads.size(); t++)
 					threads[t].join();
 			}
@@ -1520,16 +1647,11 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			}
 		} while (!stopped.load());
 	} else if (workers <= 1) {
-		runRange(0, chunkCount, 0);
+		runWorker(0);
 	} else {
 		std::vector<std::thread> threads;
-		for (int t = 0; t < workers; t++) {
-			size_t begin = chunkCount * (size_t) t / (size_t) workers;
-			size_t end = chunkCount * (size_t) (t + 1) / (size_t) workers;
-			if (begin == end)
-				continue;
-			threads.push_back(std::thread(runRange, begin, end, t));
-		}
+		for (int t = 0; t < workers; t++)
+			threads.push_back(std::thread(runWorker, t));
 		for (size_t t = 0; t < threads.size(); t++)
 			threads[t].join();
 	}
