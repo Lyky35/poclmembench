@@ -39,11 +39,24 @@ Working list, top to bottom. Commit + push after each completed step.
 
 ## 4. Stress Test - memory stresser (~80% GPU utilization, like memtest_vulkan)
 
-- [ ] OpenCL backend
-- [ ] CUDA backend
-- [ ] ROCm backend
-- [ ] Vulkan backend
-- [ ] wired to the "Stress Test" button, runs until Stop, same grid/log
+- [x] OpenCL backend
+- [x] CUDA backend
+- [x] ROCm backend
+- [x] Vulkan backend
+- [x] wired to the "Stress Test" button, runs until Stop, same grid/log
+
+  Implementation: a `stress` flag on every backend's run()/RunBench1(). In
+  stress mode the fill + readback + CRC sweep cycles continuously over all
+  chunks until the observer (Stop button) requests a stop - no warmup, no
+  timing events, one untimed fill per chunk per pass, so the GPU carries
+  memory load nearly all the time (the host CRC/scan between passes is the
+  only gap, same duty cycle memtest_vulkan has). Passing chunks stay quiet
+  in the log; failures print their chunk line; every completed pass prints
+  a "Stress pass N: X chunk(s) verified, Y error(s)" summary. The grid
+  updates per chunk like in the normal test. ROCm/Vulkan cache the chunk
+  buffers of the first pass and re-use them (no re-allocation, allocation
+  warnings print once). A stopped stress run returns FAILED when it found
+  chunk errors, otherwise "stopped".
 
 ## 5. Memory address space / VRAM stick diagnostics (investigate + implement
      what the hardware/driver exposes)

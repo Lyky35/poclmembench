@@ -235,7 +235,8 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int device, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks, int parallel) {
+		const ChunkObserver &observer, int maxChunks, int parallel,
+		int stress) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -306,6 +307,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	uint32_t expectedCrc = crc32::compute(reference.data(), mSIZE);
 
 	out << "Running Bench test on:" << name << std::endl;
+	if (stress)
+		out << "stress test: continuous fill+verify passes until stopped"
+				<< std::endl;
 	out << "Lazy chunk allocation, reserving "
 			<< headroom / (1024.0 * 1024.0)
 			<< " MB VRAM headroom for the driver and the system"
@@ -323,6 +327,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	std::atomic<size_t> chunksDone(0);
 	std::mutex outMutex;
 	std::atomic<bool> fillWarned(false);
+	/** allocation problems are only reported once, the stress test retries
+	 * the missing chunks on every pass and must not flood the log */
+	std::atomic<bool> allocWarned(false);
 
 	// host pattern for the H2D fallback fill, built once up front so the
 	// parallel workers never touch it concurrently
@@ -381,31 +388,43 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 	 */
 	auto allocChunk = [&](size_t b, void **outPtr) -> bool {
 		std::lock_guard<std::mutex> lk(allocMutex);
+		if (buffers[b] != NULL) {
+			/** already allocated in an earlier stress pass: re-use it,
+			 * no new allocation and no headroom check needed */
+			*outPtr = buffers[b];
+			return true;
+		}
 		if (exhausted.load())
 			return false;
 		size_t freeNow = 0, totalNow = 0;
 		if (g_hip.hipMemGetInfo(&freeNow, &totalNow) != 0) {
 			exhausted = true;
-			std::lock_guard<std::mutex> outLk(outMutex);
-			out << "WARNING: hipMemGetInfo failed, stopping the run after "
-					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			if (!allocWarned.exchange(true)) {
+				std::lock_guard<std::mutex> outLk(outMutex);
+				out << "WARNING: hipMemGetInfo failed, stopping the run after "
+						<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			}
 			return false;
 		}
 		if ((unsigned long long) freeNow < chunkBytes + headroom) {
 			exhausted = true;
-			std::lock_guard<std::mutex> outLk(outMutex);
-			out << "VRAM used up (" << freeNow / (1024.0 * 1024.0)
-					<< " MB free, " << headroom / (1024.0 * 1024.0)
-					<< " MB headroom reserved for the driver) after "
-					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			if (!allocWarned.exchange(true)) {
+				std::lock_guard<std::mutex> outLk(outMutex);
+				out << "VRAM used up (" << freeNow / (1024.0 * 1024.0)
+						<< " MB free, " << headroom / (1024.0 * 1024.0)
+						<< " MB headroom reserved for the driver) after "
+						<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			}
 			return false;
 		}
 		void *p = NULL;
 		if (g_hip.hipMalloc(&p, (size_t) chunkBytes) != 0) {
 			exhausted = true;
-			std::lock_guard<std::mutex> outLk(outMutex);
-			out << "Problem !!! allocation failed after "
-					<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			if (!allocWarned.exchange(true)) {
+				std::lock_guard<std::mutex> outLk(outMutex);
+				out << "Problem !!! allocation failed after "
+						<< allocatedChunks.load() << " chunk(s)" << std::endl;
+			}
 			return false;
 		}
 		buffers[b] = p;
@@ -453,39 +472,50 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 				}
 			}
 
-			// fill + time: one warmup, then the timed passes
-			hipError_t err = fillChunk(dptr);
-			if (err == 0 && haveStream && haveEvents) {
-				g_hip.hipEventRecord(evStart, stream);
-				err = fillChunk(dptr);
-				g_hip.hipEventRecord(evEnd, stream);
-				if (g_hip.hipEventSynchronize(evEnd) != 0)
-					err = 1;
-			}
-			bool timingOk = (err == 0);
+			hipError_t err = 0;
+			bool timingOk = true;
 			double totalMs = 0;
-			for (int i = 0; i < repeats && timingOk; i++) {
-				auto t0 = std::chrono::steady_clock::now();
+			if (stress) {
+				// stress mode: one untimed fill per chunk per pass, the
+				// synchronous readback below is ordered after it on the
+				// default stream, so no events and no warmup are needed
 				err = fillChunk(dptr);
-				auto t1 = std::chrono::steady_clock::now();
-				if (err != 0) {
-					timingOk = false;
-					break;
-				}
-				if (haveStream && haveEvents) {
-					float ms = 0;
+				timingOk = (err == 0);
+			} else {
+				// fill + time: one warmup, then the timed passes
+				err = fillChunk(dptr);
+				if (err == 0 && haveStream && haveEvents) {
 					g_hip.hipEventRecord(evStart, stream);
-					fillChunk(dptr);
+					err = fillChunk(dptr);
 					g_hip.hipEventRecord(evEnd, stream);
-					if (g_hip.hipEventSynchronize(evEnd) == 0
-							&& g_hip.hipEventElapsedTime(&ms, evStart, evEnd) == 0)
-						totalMs += ms;
-					else
-						totalMs += std::chrono::duration<double, std::milli>(t1 - t0)
-								.count();
-				} else {
-					totalMs += std::chrono::duration<double, std::milli>(t1 - t0)
-							.count();
+					if (g_hip.hipEventSynchronize(evEnd) != 0)
+						err = 1;
+				}
+				timingOk = (err == 0);
+				for (int i = 0; i < repeats && timingOk; i++) {
+					auto t0 = std::chrono::steady_clock::now();
+					err = fillChunk(dptr);
+					auto t1 = std::chrono::steady_clock::now();
+					if (err != 0) {
+						timingOk = false;
+						break;
+					}
+					if (haveStream && haveEvents) {
+						float ms = 0;
+						g_hip.hipEventRecord(evStart, stream);
+						fillChunk(dptr);
+						g_hip.hipEventRecord(evEnd, stream);
+						if (g_hip.hipEventSynchronize(evEnd) == 0
+								&& g_hip.hipEventElapsedTime(&ms, evStart,
+										evEnd) == 0)
+							totalMs += ms;
+						else
+							totalMs += std::chrono::duration<double,
+									std::milli>(t1 - t0).count();
+					} else {
+						totalMs += std::chrono::duration<double,
+								std::milli>(t1 - t0).count();
+					}
 				}
 			}
 
@@ -526,7 +556,9 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			double avgMs = totalMs / repeats;
 			bool ok = timingOk && readOk && artifacts == 0 && crc == expectedCrc;
 
-			{
+			// stress mode stays quiet on passing chunks: only failures and
+			// the per pass summary reach the log
+			if (!stress || !ok) {
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
 						<< memStart << "-" << std::setw(4)
@@ -546,7 +578,8 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 					out << "artifacts:" << artifacts << "(first@"
 							<< firstBadWord << ") ";
 				if (readOk && crc != expectedCrc)
-					out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+							<< ") ";
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
@@ -582,7 +615,36 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			g_hip.hipStreamDestroy(stream);
 	};
 
-	if (workers <= 1) {
+	if (stress) {
+		// stress mode: the chunk sweep cycles until the observer requests
+		// a stop, the continuous load a memory stresser applies. Later
+		// passes re-verify the cached chunks, so the pull counter resets
+		// and the exhaustion flag clears (no new allocation happens for
+		// chunks that are already there).
+		size_t pass = 0;
+		do {
+			pass++;
+			if (pass > 1) {
+				nextChunk = 0;
+				exhausted = false;
+			}
+			if (workers <= 1) {
+				runWorker();
+			} else {
+				std::vector<std::thread> threads;
+				for (int t = 0; t < workers; t++)
+					threads.push_back(std::thread(runWorker));
+				for (size_t t = 0; t < threads.size(); t++)
+					threads[t].join();
+			}
+			if (!stopped.load()) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Stress pass " << pass << ": " << chunksDone.load()
+						<< " chunk(s) verified, " << failedChunks.load()
+						<< " error(s)" << std::endl;
+			}
+		} while (!stopped.load());
+	} else if (workers <= 1) {
 		runWorker();
 	} else {
 		std::vector<std::thread> threads;
@@ -607,9 +669,15 @@ int run(int device, int chunkMB, int repeats, std::ostream &out,
 			g_hip.hipFree(buffers[i]);
 
 	if (stopped.load()) {
-		out << "STOPPED (user requested stop) after " << chunksDone.load()
-				<< " chunk(s)" << std::endl;
-		return 2;
+		if (stress)
+			out << "STOPPED (user requested stop): " << chunksDone.load()
+					<< " chunk(s) verified, " << failedChunks.load()
+					<< " error(s)" << std::endl;
+		else
+			out << "STOPPED (user requested stop) after "
+					<< chunksDone.load() << " chunk(s)" << std::endl;
+		/** a stress run that found errors stays FAILED even when stopped */
+		return stress && failedChunks.load() > 0 ? 1 : 2;
 	}
 	if (failedChunks.load() > 0) {
 		out << "RESULT: FAILED (" << failedChunks.load() << "/"

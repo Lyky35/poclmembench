@@ -854,7 +854,8 @@ static DWORD WINAPI benchThread(LPVOID param) {
 					os << "FAILED (no CUDA device found)" << std::endl;
 				else
 					result = cudaBackend::run(idx, job->chunkMB, job->repeats,
-							os, observer, job->parallel, job->ptxRung);
+							os, observer, job->parallel, job->ptxRung,
+							job->stress);
 			} else if (job->backend == BACKEND_ROCM) {
 				// the agent selector wins over the OpenCL name mapping
 				int idx = job->rocmDevice >= 0 ? job->rocmDevice
@@ -863,7 +864,7 @@ static DWORD WINAPI benchThread(LPVOID param) {
 					os << "FAILED (no ROCm device found)" << std::endl;
 				else
 					result = rocmBackend::run(idx, job->chunkMB, job->repeats,
-							os, observer, 0, job->parallel);
+							os, observer, 0, job->parallel, job->stress);
 			} else if (job->backend == BACKEND_VULKAN) {
 				int idx = mapDeviceIndex(BACKEND_VULKAN, job->deviceName);
 				if (idx < 0)
@@ -871,7 +872,7 @@ static DWORD WINAPI benchThread(LPVOID param) {
 				else
 					result = vulkanBackend::run(idx, job->chunkMB,
 							job->repeats, os, observer, 0,
-							job->parallel);
+							job->parallel, job->stress);
 			} else {
 				OclEngine engine(job->platform, job->device, os);
 				engine.setChunkObserver(observer);
@@ -880,7 +881,7 @@ static DWORD WINAPI benchThread(LPVOID param) {
 						<< " GB global memory)" << std::endl;
 				engine.clinfo(os);
 				result = engine.RunBench1("membench_write", job->chunkMB,
-						job->repeats, job->parallel);
+						job->repeats, job->parallel, job->stress);
 			}
 			PostMessageA(hwnd, WM_APP_DONE, result, 0);
 		} catch (const std::exception &e) {
@@ -1001,8 +1002,10 @@ static void startBenchmark(bool stress) {
 
 	g_running = true;
 	g_stopRequested = false;
-	// the run button doubles as the Stop button while the test runs
+	// the run button doubles as the Stop button while the test runs; the
+	// stress button is start-only and waits for the current run to end
 	SetWindowTextA(g_runButton, "Stop");
+	EnableWindow(g_stressButton, FALSE);
 	/** the log window stays as it is while the test runs; it pops up with
 	 * the result when the test finishes (WM_APP_DONE) */
 	setStatus(stress ? "Running stress test..." : "Running benchmark...");
@@ -1197,8 +1200,7 @@ static void createControls(HWND hwnd) {
 	g_stressButton = makeControl("BUTTON", "Stress Test", BS_PUSHBUTTON, 630,
 			42, 116, 28, hwnd, ID_STRESS_BUTTON, uiFont);
 	EnableWindow(g_runButton, FALSE); // until platforms are enumerated
-	/** the stress backends arrive with the stress test update */
-	EnableWindow(g_stressButton, FALSE);
+	EnableWindow(g_stressButton, FALSE); // until the backend probe is done
 
 	// --- row 3: chunk size + simultaneous chunks + log toggle
 	makeControl("STATIC", "Chunk size:", SS_LEFT, 12, 84, 70, 16, hwnd, 0,
@@ -1420,6 +1422,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		g_running = false;
 		SetWindowTextA(g_runButton, "Run Test");
 		EnableWindow(g_runButton, TRUE);
+		EnableWindow(g_stressButton,
+				(g_backendFlags & 7) != 0 || !g_platforms.empty());
 		/** when the log window is hidden the test pops it up with the
 		 * result, and the bottom status bar says finished or failed */
 		if (!g_logVisible)
@@ -1472,8 +1476,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 		}
 		updateBackendSelectors();
 		// Run stays possible when a non-OpenCL backend is present even if
-		// this machine has no OpenCL platform at all
+		// this machine has no OpenCL platform at all; the stress test runs
+		// on every backend, so it shares the condition
 		EnableWindow(g_runButton, (wParam & 7) != 0 || !g_platforms.empty());
+		EnableWindow(g_stressButton,
+				(wParam & 7) != 0 || !g_platforms.empty());
 		return 0;
 	}
 

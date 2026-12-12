@@ -434,7 +434,8 @@ std::vector<BackendDeviceInfo> enumerate() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int maxChunks, int parallel) {
+		const ChunkObserver &observer, int maxChunks, int parallel,
+		int stress) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -787,6 +788,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	uint32_t expectedCrc = crc32::compute(reference.data(), (size_t) mSIZE);
 
 	out << "Running Bench test on:" << props.deviceName << std::endl;
+	if (stress)
+		out << "stress test: continuous fill+verify passes until stopped"
+				<< std::endl;
 
 	// dispatch width, capped by the device limit (the kernel is a grid stride
 	// loop, so a capped dispatch still fills the whole chunk)
@@ -956,6 +960,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	std::mutex slabMutex; /** serialises the slab suballocation */
 	bool slabLogged = false; /** chunk memory type logged once */
 	std::atomic<bool> timingWarned(false); /** timestamp disagreement */
+	/** allocation problems are only reported once, the stress test retries
+	 * the missing chunks on every pass and must not flood the log */
+	std::atomic<bool> allocWarned(false);
 	const size_t chunkCount = (size_t) chunkLimit;
 	// one slot per chunk up front: every worker fills its own slots, so
 	// the vector never reallocates while the workers run
@@ -1017,9 +1024,14 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 					| VK_BUFFER_USAGE_TRANSFER_DST_BIT
 					| VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 			bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-			VkBuffer buffer = VK_NULL_HANDLE;
-			VkResult aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
-			if (aerr == VK_SUCCESS) {
+			/** stress passes after the first re-use the cached buffer: no
+			 * new allocation and no slab binding for it */
+			const bool fresh = s.buffers[b] == VK_NULL_HANDLE;
+			VkBuffer buffer = s.buffers[b];
+			VkResult aerr = VK_SUCCESS;
+			if (fresh)
+				aerr = g_vk.vkCreateBuffer(s.device, &bc, NULL, &buffer);
+			if (aerr == VK_SUCCESS && fresh) {
 				VkMemoryRequirements req;
 				memset(&req, 0, sizeof(req));
 				g_vk.vkGetBufferMemoryRequirements(s.device, buffer, &req);
@@ -1094,8 +1106,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			if (aerr != VK_SUCCESS) {
 				/** device memory used up (or the allocation failed): report
 				 * this chunk as failed and stop, like the allocation loops of
-				 * the other backends */
-				{
+				 * the other backends. Only the first failure reaches the
+				 * log, the stress test retries on every pass. */
+				if (!allocWarned.exchange(true)) {
 					std::lock_guard<std::mutex> lk(outMutex);
 					out << "Problem !!! allocation failed after "
 							<< allocatedChunks.load() << " chunk(s)" << std::endl;
@@ -1115,8 +1128,10 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 				failedChunks++;
 				break;
 			}
-			s.buffers[b] = buffer;
-			allocatedChunks++;
+			if (fresh) {
+				s.buffers[b] = buffer;
+				allocatedChunks++;
+			}
 			w.curBuf = b;
 
 			// point the descriptor set at this chunk
@@ -1135,10 +1150,27 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			wds.pBufferInfo = &dbi;
 			g_vk.vkUpdateDescriptorSets(s.device, 1, &wds, 0, NULL);
 
-			// warmup
-			VkResult err = record(w, false, false);
-			if (err == VK_SUCCESS)
-				err = submitAndWait(w);
+			VkResult err;
+			bool timingOk = true;
+			double totalMs = 0;
+			double hostMsTotal = 0;
+			bool timingDiverged = false;
+			if (stress) {
+				// stress mode: one untimed fill dispatch per chunk per
+				// pass; the readback copy below is submitted after it on
+				// the same queue, so the ordering holds without
+				// timestamps or warmup
+				err = record(w, false, false);
+				if (err == VK_SUCCESS)
+					err = submitAndWait(w);
+				timingOk = (err == VK_SUCCESS);
+			} else {
+				// warmup
+				err = record(w, false, false);
+				if (err == VK_SUCCESS)
+					err = submitAndWait(w);
+				timingOk = (err == VK_SUCCESS);
+			}
 
 			// timed runs (fill only, no readback copy in the timed
 			// passes): the dispatches go into groups of vkBatch with one
@@ -1148,11 +1180,7 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			// timestamps: when the two disagree by more than 2x, the
 			// chunk line carries the host clock value as well (the
 			// timestamp period is driver reported and can be wrong)
-			bool timingOk = (err == VK_SUCCESS);
-			double totalMs = 0;
-			double hostMsTotal = 0;
-			bool timingDiverged = false;
-			for (int done = 0; done < repeats && timingOk;) {
+			for (int done = 0; !stress && done < repeats && timingOk;) {
 				const int count = repeats - done < vkBatch
 						? repeats - done : vkBatch;
 				err = recordBatch(w, count);
@@ -1251,7 +1279,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 						" as well" << std::endl;
 			}
 
-			{
+			// stress mode stays quiet on passing chunks: only failures and
+			// the per pass summary reach the log
+			if (!stress || !ok) {
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
 						<< memStart << "-" << std::setw(4)
@@ -1307,7 +1337,38 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		g_vk.vkDestroyFence(s.device, w.fence, NULL);
 	};
 
-	if (workers <= 1) {
+	if (stress) {
+		// stress mode: the whole chunk sweep cycles until the observer
+		// requests a stop, the continuous load a memory stresser applies.
+		// Chunk buffers allocated in the first pass are cached in
+		// s.buffers and re-used by the later passes.
+		size_t pass = 0;
+		do {
+			pass++;
+			if (workers <= 1) {
+				runRange(0, chunkCount, 0);
+			} else {
+				std::vector<std::thread> threads;
+				for (int t = 0; t < workers; t++) {
+					size_t begin =
+							chunkCount * (size_t) t / (size_t) workers;
+					size_t end =
+							chunkCount * (size_t) (t + 1) / (size_t) workers;
+					if (begin == end)
+						continue;
+					threads.push_back(std::thread(runRange, begin, end, t));
+				}
+				for (size_t t = 0; t < threads.size(); t++)
+					threads[t].join();
+			}
+			if (!stopped.load()) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Stress pass " << pass << ": " << chunksDone.load()
+						<< " chunk(s) verified, " << failedChunks.load()
+						<< " error(s)" << std::endl;
+			}
+		} while (!stopped.load());
+	} else if (workers <= 1) {
 		runRange(0, chunkCount, 0);
 	} else {
 		std::vector<std::thread> threads;
@@ -1330,9 +1391,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	s.release();
 
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << chunksDone.load()
-				<< " chunk(s)" << std::endl;
-		return 2;
+		if (stress)
+			out << "STOPPED (user requested stop): " << chunksDone.load()
+					<< " chunk(s) verified, " << failedChunks.load()
+					<< " error(s)" << std::endl;
+		else
+			out << "STOPPED (user requested stop) after "
+					<< chunksDone.load() << " chunk(s)" << std::endl;
+		/** a stress run that found errors stays FAILED even when stopped */
+		return stress && failedChunks.load() > 0 ? 1 : 2;
 	}
 
 	if (failedChunks == 0) {

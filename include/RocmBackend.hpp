@@ -38,12 +38,18 @@ std::vector<BackendDeviceInfo> enumerate();
  *        GPUs with a lot of VRAM)
  * @param parallel 1 = sequential chunks, >1 = spread the chunks over
  *        that many worker threads (one chunk per CPU core in the GUI)
+ * @param stress stress test mode: instead of a finite benchmark, fill +
+ *        readback + CRC passes cycle continuously over all chunks until
+ *        the observer requests a stop, the load a memory stresser applies
+ *        (like memtest_vulkan). Per chunk lines are only printed on
+ *        failure, a summary line marks every completed pass. Allocated
+ *        chunks are cached and re-used by the later passes.
  * @return 0 when all chunks passed, 1 when FAILED was reported,
  *         2 when the chunk observer requested a stop
  */
 int run(int device, int chunkMB, int repeats, std::ostream &out,
 		const ChunkObserver &observer, int maxChunks = 0,
-		int parallel = 1);
+		int parallel = 1, int stress = 0);
 
 }
 

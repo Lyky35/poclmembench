@@ -173,7 +173,7 @@ void OclEngine::clinfo(std::ostream &info) {
 }
 // -------------------------------------------------------------------------------
 int OclEngine::RunBench1(const std::string& function, const int size,
-		const int repeats, const int parallel) {
+		const int repeats, const int parallel, const int stress) {
 	checksFailed = false;
 	allocErrors = 0;
 
@@ -196,6 +196,9 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 	size_t wordCount = mSIZE / sizeof(cl_int);
 
 	out << "Running Bench test on:" << device.getInfo<CL_DEVICE_NAME>() << std::endl;
+	if (stress)
+		out << "stress test: continuous fill+verify passes until stopped"
+				<< std::endl;
 
 	cl_int err = CL_SUCCESS;
 	cl::Kernel kernel(prg, function.c_str(), &err);
@@ -259,7 +262,9 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 			ChunkCheck chk;
 			chk.expectedCrc = expectedCrc;
 
-			{
+			// stress mode prints the chunk line only on failure (below),
+			// the quiet passes would flood the log
+			if (!stress) {
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr;
 				out << " (" << std::setw(4) << memStart << "-" << std::setw(4)
@@ -281,33 +286,43 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 			chk.err = kernel.setArg(0, buffers[b]);
 		chk.step = "setArg";
 
-			// warmup
-			if (chk.err == CL_SUCCESS) {
-				chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
-				chk.step = "warmup enqueueNDRangeKernel";
-			}
-
 			cl::Event myEvent;
 			double tick2 = 0;
-			for (int i = 0; i < repeats && chk.err == CL_SUCCESS; i++) { // repeat loop (for each buffer)
-				chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT), cl::NullRange, NULL, &myEvent);
-				chk.step = "enqueueNDRangeKernel";
-				if (chk.err != CL_SUCCESS)
-					break;
-				chk.err = myEvent.wait();
-				chk.step = "event wait";
-				if (chk.err != CL_SUCCESS)
-					break;
-				cl_int startErr = CL_SUCCESS;
-				cl_int endErr = CL_SUCCESS;
-				cl_ulong tStart = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_START>(&startErr);
-				cl_ulong tEnd = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_END>(&endErr);
-				if (startErr != CL_SUCCESS || endErr != CL_SUCCESS) {
-					chk.err = (startErr != CL_SUCCESS) ? startErr : endErr;
-					chk.step = "profiling info";
-					break;
+			if (stress) {
+				// stress mode: one untimed fill per chunk per pass; the
+				// blocking readback below is queue ordered after it, so
+				// no events and no warmup are needed
+				if (chk.err == CL_SUCCESS) {
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
+					chk.step = "enqueueNDRangeKernel";
 				}
-				tick2 += (tEnd - tStart);
+			} else {
+				// warmup
+				if (chk.err == CL_SUCCESS) {
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT));
+					chk.step = "warmup enqueueNDRangeKernel";
+				}
+
+				for (int i = 0; i < repeats && chk.err == CL_SUCCESS; i++) { // repeat loop (for each buffer)
+					chk.err = wqueue.enqueueNDRangeKernel(kernel, cl::NDRange(0), cl::NDRange(mCOUNT), cl::NullRange, NULL, &myEvent);
+					chk.step = "enqueueNDRangeKernel";
+					if (chk.err != CL_SUCCESS)
+						break;
+					chk.err = myEvent.wait();
+					chk.step = "event wait";
+					if (chk.err != CL_SUCCESS)
+						break;
+					cl_int startErr = CL_SUCCESS;
+					cl_int endErr = CL_SUCCESS;
+					cl_ulong tStart = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_START>(&startErr);
+					cl_ulong tEnd = myEvent.getProfilingInfo<CL_PROFILING_COMMAND_END>(&endErr);
+					if (startErr != CL_SUCCESS || endErr != CL_SUCCESS) {
+						chk.err = (startErr != CL_SUCCESS) ? startErr : endErr;
+						chk.step = "profiling info";
+						break;
+					}
+					tick2 += (tEnd - tStart);
+				}
 			}
 
 			//error check: read the whole chunk back to the host
@@ -332,21 +347,27 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 			}
 
 			double avgMs = tick2 / pow(10, 6) / repeats;
-			{
+			// stress mode stays quiet on passing chunks: only failures and
+			// the per pass summary reach the log
+			if (!stress || !chk.ok()) {
 				std::lock_guard<std::mutex> lk(outMutex);
+				if (stress)
+					out << "Chunk: " << std::setw(3) << nr << " ("
+							<< std::setw(4) << memStart << "-"
+							<< std::setw(4) << (memStart + size) << ")MB";
 				out << " Speed: ";
-			if (chk.err == CL_SUCCESS && avgMs > 0)
-				out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
-			else
-				out << "n/a ";
-			if (chk.readOk)
-				out << "crc:" << toHex(chk.crc) << " ";
-			if (chk.err != CL_SUCCESS)
-				out << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
-			if (chk.artifacts > 0)
-				out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
-			if (chk.readOk && chk.crc != chk.expectedCrc)
-				out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
+				if (chk.err == CL_SUCCESS && avgMs > 0)
+					out << std::fixed << std::setprecision(2) << mSIZE / avgMs / pow(2, 20) << " GByte/s ";
+				else
+					out << "n/a ";
+				if (chk.readOk)
+					out << "crc:" << toHex(chk.crc) << " ";
+				if (chk.err != CL_SUCCESS)
+					out << "error:" << clErrorName(chk.err) << "@" << chk.step << " ";
+				if (chk.artifacts > 0)
+					out << "artifacts:" << chk.artifacts << "(first@" << chk.firstBadWord << ") ";
+				if (chk.readOk && chk.crc != chk.expectedCrc)
+					out << "crc_mismatch(expected:" << toHex(chk.expectedCrc) << ") ";
 				out << (chk.ok() ? "OK" : "FAILED") << std::endl;
 			}
 
@@ -376,7 +397,36 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 		}
 	};
 
-	if (workers <= 1) {
+	if (stress) {
+		// stress mode: the whole chunk sweep cycles until the observer
+		// requests a stop, the continuous load a memory stresser applies
+		size_t pass = 0;
+		do {
+			pass++;
+			if (workers <= 1) {
+				runRange(0, chunkCount);
+			} else {
+				std::vector<std::thread> threads;
+				for (int t = 0; t < workers; t++) {
+					size_t begin =
+							chunkCount * (size_t) t / (size_t) workers;
+					size_t end =
+							chunkCount * (size_t) (t + 1) / (size_t) workers;
+					if (begin == end)
+						continue;
+					threads.push_back(std::thread(runRange, begin, end));
+				}
+				for (size_t t = 0; t < threads.size(); t++)
+					threads[t].join();
+			}
+			if (!stopped.load()) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Stress pass " << pass << ": " << chunksDone.load()
+						<< " chunk(s) verified, " << failedChunks.load()
+						<< " error(s)" << std::endl;
+			}
+		} while (!stopped.load());
+	} else if (workers <= 1) {
 		runRange(0, chunkCount);
 	} else {
 		std::vector<std::thread> threads;
@@ -395,10 +445,15 @@ int OclEngine::RunBench1(const std::string& function, const int size,
 		checksFailed = true;
 
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << chunksDone.load()
-				<< " chunk(s)"
-				<< std::endl;
-		return 2;
+		if (stress)
+			out << "STOPPED (user requested stop): " << chunksDone.load()
+					<< " chunk(s) verified, " << failedChunks.load()
+					<< " error(s)" << std::endl;
+		else
+			out << "STOPPED (user requested stop) after "
+					<< chunksDone.load() << " chunk(s)" << std::endl;
+		/** a stress run that found errors stays FAILED even when stopped */
+		return stress && failedChunks > 0 ? 1 : 2;
 	}
 
 	err = queue.finish();

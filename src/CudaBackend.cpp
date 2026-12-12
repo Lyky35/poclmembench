@@ -282,7 +282,8 @@ std::string unavailableReason() {
 }
 
 int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
-		const ChunkObserver &observer, int parallel, int ptxRung) {
+		const ChunkObserver &observer, int parallel, int ptxRung,
+		int stress) {
 	if (chunkMB <= 0 || repeats <= 0) {
 		out << "FAILED (invalid chunk size or repeats)" << std::endl;
 		return 1;
@@ -429,6 +430,9 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	}
 	out << "kernel: " << kPtxVariants[loadedVariant].name << " loaded"
 			<< std::endl;
+	if (stress)
+		out << "stress test: continuous fill+verify passes until stopped"
+				<< std::endl;
 
 	// allocate chunks until the device memory is used up, same formula as
 	// OclEngine::AllocBuffers()
@@ -518,36 +522,48 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			int n = vectorCount;
 			void *args[2] = { &dptr, &n };
 
-			// warmup
-			CUresult err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
-					1, 1, 0, stream, args, NULL);
-			if (err == 0) {
-				g_cuda.cuEventRecord(evStart, stream);
-				g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE, 1, 1, 0,
-						stream, args, NULL);
-				g_cuda.cuEventRecord(evEnd, stream);
-				g_cuda.cuEventSynchronize(evEnd);
-			}
-
-			// timed runs
-			bool timingOk = (err == 0);
+			CUresult err = 0;
+			bool timingOk = true;
 			double totalMs = 0;
-			for (int i = 0; i < repeats && timingOk; i++) {
-				g_cuda.cuEventRecord(evStart, stream);
-				err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE, 1, 1,
-						0, stream, args, NULL);
-				if (err != 0) {
-					timingOk = false;
-					break;
+			if (stress) {
+				// stress mode: one untimed fill per chunk per pass; the
+				// synchronous readback below is stream ordered after it,
+				// so no events and no warmup are needed and the GPU stays
+				// as busy as possible
+				err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+						1, 1, 0, stream, args, NULL);
+				timingOk = (err == 0);
+			} else {
+				// warmup
+				err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+						1, 1, 0, stream, args, NULL);
+				if (err == 0) {
+					g_cuda.cuEventRecord(evStart, stream);
+					g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+							1, 1, 0, stream, args, NULL);
+					g_cuda.cuEventRecord(evEnd, stream);
+					g_cuda.cuEventSynchronize(evEnd);
 				}
-				g_cuda.cuEventRecord(evEnd, stream);
-				if (g_cuda.cuEventSynchronize(evEnd) != 0) {
-					timingOk = false;
-					break;
+
+				// timed runs
+				timingOk = (err == 0);
+				for (int i = 0; i < repeats && timingOk; i++) {
+					g_cuda.cuEventRecord(evStart, stream);
+					err = g_cuda.cuLaunchKernel(function, grid, 1, 1, BLOCK_SIZE,
+							1, 1, 0, stream, args, NULL);
+					if (err != 0) {
+						timingOk = false;
+						break;
+					}
+					g_cuda.cuEventRecord(evEnd, stream);
+					if (g_cuda.cuEventSynchronize(evEnd) != 0) {
+						timingOk = false;
+						break;
+					}
+					float ms = 0;
+					g_cuda.cuEventElapsedTime(&ms, evStart, evEnd);
+					totalMs += ms;
 				}
-				float ms = 0;
-				g_cuda.cuEventElapsedTime(&ms, evStart, evEnd);
-				totalMs += ms;
 			}
 
 			// read the whole chunk back to the host
@@ -579,26 +595,30 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 			bool ok = timingOk && readOk && artifacts == 0
 					&& crc == expectedCrc;
 
-			{
+			// stress mode stays quiet on passing chunks: only failures and
+			// the per pass summary reach the log
+			if (!stress || !ok) {
 				std::lock_guard<std::mutex> lk(outMutex);
 				out << "Chunk: " << std::setw(3) << nr << " (" << std::setw(4)
 						<< memStart << "-" << (memStart + chunkMB)
 						<< ")MB";
-			out << " Speed: ";
-			if (timingOk && avgMs > 0)
-				out << std::fixed << std::setprecision(2) << mSIZE / avgMs
-						/ pow(2, 20) << " GByte/s ";
-			else
-				out << "n/a ";
-			out << "crc:" << toHex(crc) << " ";
-			if (!timingOk)
-				out << "error:cu result " << err << " ";
-			else if (!readOk)
-				out << "error:cuMemcpyDtoH failed ";
-			if (artifacts > 0)
-				out << "artifacts:" << artifacts << "(first@" << firstBadWord << ") ";
-			if (readOk && crc != expectedCrc)
-				out << "crc_mismatch(expected:" << toHex(expectedCrc) << ") ";
+				out << " Speed: ";
+				if (timingOk && avgMs > 0)
+					out << std::fixed << std::setprecision(2) << mSIZE / avgMs
+							/ pow(2, 20) << " GByte/s ";
+				else
+					out << "n/a ";
+				out << "crc:" << toHex(crc) << " ";
+				if (!timingOk)
+					out << "error:cu result " << err << " ";
+				else if (!readOk)
+					out << "error:cuMemcpyDtoH failed ";
+				if (artifacts > 0)
+					out << "artifacts:" << artifacts << "(first@"
+							<< firstBadWord << ") ";
+				if (readOk && crc != expectedCrc)
+					out << "crc_mismatch(expected:" << toHex(expectedCrc)
+							<< ") ";
 				out << (ok ? "OK" : "FAILED") << std::endl;
 			}
 
@@ -639,7 +659,36 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 		}
 	};
 
-	if (workers <= 1) {
+	if (stress) {
+		// stress mode: the whole chunk sweep cycles until the observer
+		// requests a stop, the continuous load a memory stresser applies
+		size_t pass = 0;
+		do {
+			pass++;
+			if (workers <= 1) {
+				runRange(0, chunkCount);
+			} else {
+				std::vector<std::thread> threads;
+				for (int t = 0; t < workers; t++) {
+					size_t begin =
+							chunkCount * (size_t) t / (size_t) workers;
+					size_t end =
+							chunkCount * (size_t) (t + 1) / (size_t) workers;
+					if (begin == end)
+						continue;
+					threads.push_back(std::thread(runRange, begin, end));
+				}
+				for (size_t t = 0; t < threads.size(); t++)
+					threads[t].join();
+			}
+			if (!stopped.load()) {
+				std::lock_guard<std::mutex> lk(outMutex);
+				out << "Stress pass " << pass << ": " << chunksDone.load()
+						<< " chunk(s) verified, " << failedChunks.load()
+						<< " error(s)" << std::endl;
+			}
+		} while (!stopped.load());
+	} else if (workers <= 1) {
 		runRange(0, chunkCount);
 	} else {
 		std::vector<std::thread> threads;
@@ -661,9 +710,15 @@ int run(int deviceIdx, int chunkMB, int repeats, std::ostream &out,
 	g_cuda.cuCtxDestroy(ctx);
 
 	if (stopped) {
-		out << "STOPPED (user requested stop) after " << chunksDone.load()
-				<< " chunk(s)" << std::endl;
-		return 2;
+		if (stress)
+			out << "STOPPED (user requested stop): " << chunksDone.load()
+					<< " chunk(s) verified, " << failedChunks.load()
+					<< " error(s)" << std::endl;
+		else
+			out << "STOPPED (user requested stop) after "
+					<< chunksDone.load() << " chunk(s)" << std::endl;
+		/** a stress run that found errors stays FAILED even when stopped */
+		return stress && failedChunks > 0 ? 1 : 2;
 	}
 
 	if (failedChunks == 0) {
